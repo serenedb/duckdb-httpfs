@@ -280,8 +280,8 @@ FileWriteMode S3FileSystem::GetWriteMode(FileHandle &) {
 	return FileWriteMode::CONCURRENT_SEQUENTIAL;
 }
 
-bool S3FileSystem::DirectoryExists(Context &context, const string &) {
-	return true;
+FileExistence S3FileSystem::TryDirectoryExists(Context &, const string &, optional_ptr<ErrorData>) {
+	return FileExistence::EXISTS;
 }
 
 bool S3FileSystem::SupportsListFilesExtended() const {

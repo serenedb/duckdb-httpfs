@@ -2933,7 +2933,8 @@ TEST_CASE("S3 request failures retain their final request context", "[httpfs][s3
 		result = httpfs.GetRequest(hfh, path, {}, hfh.GetReadConfig(), *download);
 	} else {
 		char buffer;
-		result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+		const FileReadTarget read_target {data_ptr_cast(&buffer), 1};
+		result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, std::span(&read_target, 1));
 	}
 	REQUIRE(result.response);
 	REQUIRE(result.response->status == HTTPStatusCode::BadRequest_400);
@@ -2983,7 +2984,8 @@ TEST_CASE("S3 range failures do not fall back or expose URL credentials", "[http
 		auto &httpfs = handle->file_system.Cast<HTTPFileSystem>();
 		auto initial = hfh.request_session->Capture();
 		char buffer = '\0';
-		auto result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+		const FileReadTarget read_target {data_ptr_cast(&buffer), 1};
+		auto result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, std::span(&read_target, 1));
 		CHECK(result.range_not_supported);
 		REQUIRE(result.response);
 		CHECK(result.response->status == HTTPStatusCode::OK_200);
@@ -3074,7 +3076,8 @@ TEST_CASE("S3 request results retain their final request snapshot", "[httpfs][s3
 		result = httpfs.GetRequest(hfh, path, {}, hfh.GetReadConfig(), *download);
 	} else {
 		char buffer = '\0';
-		result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+		const FileReadTarget read_target {data_ptr_cast(&buffer), 1};
+		result = httpfs.GetRangeRequest(hfh, path, {}, hfh.GetReadConfig(), 0, std::span(&read_target, 1));
 		CHECK(buffer == 'a');
 	}
 	REQUIRE(result.response);

@@ -1038,14 +1038,14 @@ HTTPRequestResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HT
 
 HTTPRequestResult S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
                                                 const HTTPReadConfig &read_config, idx_t file_offset,
-                                                data_ptr_t buffer_out, idx_t buffer_out_len) {
+                                                std::span<const FileReadTarget> targets) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
 	const S3RequestSpec spec {
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
 	auto result = S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec, [&](S3RequestData &request_data) {
 		auto &params = request_data.http_params->Cast<HTTPFSParams>();
 		return RunGetRangeRequest(s3_handle, request_data.target, request_data.headers, params, read_config,
-		                          file_offset, buffer_out, buffer_out_len, [&](BaseRequest &request) {
+		                          file_offset, targets, [&](BaseRequest &request) {
 			                          return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
 		                          });
 	});

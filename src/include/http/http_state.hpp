@@ -187,7 +187,7 @@ private:
 	bool active = true;
 };
 
-//! Per-path state shared by all HTTP file handles in a query
+//! Per-path state shared by all HTTP file handles in a query, except those opened without caching
 class HTTPFileState {
 public:
 	HTTPFileState() : cached_file(make_shared_ptr<CachedFile>()) {
@@ -224,6 +224,7 @@ struct HTTPStateCounters {
 	idx_t post_count = 0;
 	idx_t delete_count = 0;
 	idx_t options_count = 0;
+	idx_t patch_count = 0;
 
 	//! Transferred bytes
 	idx_t total_bytes_received = 0;
@@ -266,6 +267,7 @@ private:
 	atomic<idx_t> post_count {0};
 	atomic<idx_t> delete_count {0};
 	atomic<idx_t> options_count {0};
+	atomic<idx_t> patch_count {0};
 	atomic<idx_t> total_bytes_received {0};
 	atomic<idx_t> total_bytes_sent {0};
 
@@ -275,7 +277,7 @@ private:
 
 	//! Protects the per-path state map
 	annotated_mutex file_states_mutex;
-	//! Per-path state shared by all file handles in this query
+	//! Per-path state shared by file handles in this query
 	unordered_map<string, shared_ptr<HTTPFileState>> file_states DUCKDB_GUARDED_BY(file_states_mutex);
 };
 

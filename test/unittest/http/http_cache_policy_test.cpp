@@ -108,4 +108,88 @@ TEST_CASE("HTTP cache validation follows file options and session settings", "[h
 	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
 }
 
+static unique_ptr<FileHandle> OpenWithCachingMode(Connection &con, const string &path, const string &caching_mode,
+                                                  bool full_download) {
+	OpenFileInfo file(path);
+	file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+	file.extended_info->options["force_full_download"] = Value::BOOLEAN(full_download);
+	if (!caching_mode.empty()) {
+		file.extended_info->options["caching_mode"] = Value(caching_mode);
+	}
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	return fs.OpenFile(file, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+}
+
+TEST_CASE("HTTP files opened without caching keep nothing past their handle", "[httpfs][cache]") {
+	const bool s3 = GENERATE(false, true);
+	const bool full_download = GENERATE(false, true);
+	const bool global_metadata_cache = GENERATE(false, true);
+	CAPTURE(s3, full_download, global_metadata_cache);
+	MockS3Server server {MockS3ServerConfig()};
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0);
+	HTTPTestHelper::RequireQueryOk(con, string("SET enable_http_metadata_cache=") +
+	                                        (global_metadata_cache ? "true" : "false"));
+	if (s3) {
+		HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET caching_mode (TYPE S3, KEY_ID 'test-key', "
+		                                    "SECRET 'test-secret', REGION 'us-east-1', ENDPOINT '" +
+		                                        server.Endpoint() + "', URL_STYLE 'path', USE_SSL false)");
+	}
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	const vector<pair<string, idx_t>> opens = {{"NO_CACHING", 1}, {"NO_CACHING", 2}, {"", 3},
+	                                           {"", 3},           {"NO_CACHING", 4}, {"CACHE_REMOTE_ONLY", 4}};
+	for (const auto &[caching_mode, expected_requests] : opens) {
+		CAPTURE(caching_mode, expected_requests);
+		auto handle = OpenWithCachingMode(con, s3 ? server.S3Path() : server.HTTPPath(), caching_mode, full_download);
+		auto outcome = HTTPTestHelper::TryReadHandle(con, *handle, 0, server.ObjectData().size());
+		INFO(outcome.error);
+		REQUIRE_FALSE(outcome.failed);
+		REQUIRE(outcome.data == server.ObjectData());
+		weak_ptr<HTTPFileState> file_state = handle->Cast<HTTPFileHandle>().file_state;
+		handle.reset();
+		CHECK(file_state.expired() == (caching_mode == "NO_CACHING"));
+		CHECK(HTTPTestHelper::CountRequests(server.Observations(), full_download ? "GET" : "HEAD", 200) ==
+		      expected_requests);
+	}
+	const auto counters = HTTPState::TryGetState(*con.context)->GetCounters();
+	CHECK(counters.head_count + counters.get_count == server.Observations().size());
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+}
+
+TEST_CASE("A failed read without caching keeps the download other handles share", "[httpfs][cache][full-download]") {
+	MockS3ServerConfig config;
+	config.object.data = "AB";
+	config.metadata.head_content_length = 3;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	MockS3Server server(std::move(config));
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto handle = OpenWithCachingMode(con, server.HTTPPath(), "", true);
+	REQUIRE(HTTPTestHelper::CountRequests(server.Observations(), "GET", 200) == 1);
+	handle = OpenWithCachingMode(con, server.HTTPPath(), "NO_CACHING", false);
+	auto outcome = HTTPTestHelper::TryReadHandle(con, *handle, 0, 1);
+	REQUIRE(outcome.failed);
+	REQUIRE(outcome.error.find("size reported by HEAD") != string::npos);
+	REQUIRE(HTTPTestHelper::CountRequests(server.Observations(), "GET", 200) == 2);
+	handle = OpenWithCachingMode(con, server.HTTPPath(), "", true);
+	REQUIRE(HTTPTestHelper::CountRequests(server.Observations(), "GET", 200) == 2);
+	handle.reset();
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
+TEST_CASE("An unknown caching mode is refused before any request", "[httpfs][cache]") {
+	MockS3Server server {MockS3ServerConfig()};
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	REQUIRE_THROWS_WITH(OpenWithCachingMode(con, server.HTTPPath(), "SOMETIMES", true),
+	                    Catch::Contains("unrecognized value") && Catch::Contains("CachingMode"));
+	REQUIRE(server.Observations().empty());
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+}
+
 } // namespace duckdb

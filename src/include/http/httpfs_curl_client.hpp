@@ -20,9 +20,9 @@ long GetCurlMinTLSVersion(); // NOLINT(google-runtime-int): curl option values a
 class CURLURLHandle {
 private:
 	explicit CURLURLHandle(CURLU *handle_p);
+	friend class HTTPFSCurlClient;
 
 public:
-	CURLURLHandle();
 	CURLURLHandle(const CURLURLHandle &other);
 	~CURLURLHandle();
 

@@ -30,6 +30,8 @@ struct HTTPReadConfig {
 	string etag;
 	bool validate_etag = false;
 	bool auto_fallback_to_full_download = false;
+	//! Told of the targets a range response fills, as its bytes arrive
+	optional_ptr<FileReadProgress> progress;
 };
 
 struct HTTPRequestTarget {
@@ -138,10 +140,12 @@ public:
 	bool initialized = false;
 	bool auto_fallback_to_full_file_download = true;
 	bool write_overwrite_mode = false;
+	bool metadata_only = false;
+	bool no_caching = false;
 	//! Set when opened with FILE_FLAGS_NULL_IF_NOT_EXISTS and the server answered 404
 	bool file_not_found = false;
 
-	//! Per-path state shared by all handles in this query
+	//! Per-path state shared by all handles in this query, the handle's own with no_caching
 	shared_ptr<HTTPFileState> file_state;
 	optional_ptr<Allocator> buffer_allocator;
 
@@ -176,6 +180,9 @@ public:
 	vector<OpenFileInfo> Glob(Context &context, const string &path) override;
 
 	void Read(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
+	void ReadScattered(FileHandle &handle, std::span<const FileReadTarget> targets, idx_t location) override;
+	void ReadStreamed(FileHandle &handle, std::span<const FileReadTarget> targets, idx_t location,
+	                  FileReadProgress &progress) override;
 	int64_t Read(FileHandle &handle, void *buffer, int64_t nr_bytes) override;
 	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
 	int64_t Write(FileHandle &handle, void *buffer, int64_t nr_bytes) override;
@@ -185,7 +192,7 @@ public:
 	string GetVersionTag(FileHandle &handle) override;
 	optional<timestamp_t> GetCacheValidUntil(FileHandle &handle) override;
 	FileMetadata Stats(FileHandle &handle) override;
-	bool FileExists(Context &context, const string &filename) override;
+	FileExistence TryFileExists(Context &context, const string &filename, optional_ptr<ErrorData> error) override;
 	void Seek(FileHandle &handle, idx_t location) override;
 	idx_t SeekPosition(FileHandle &handle) override;
 	bool CanHandleFile(const string &fpath) override;
@@ -204,15 +211,15 @@ public:
 
 	//! HTTP request overrides
 	virtual HTTPRequestResult HeadRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);
-	//! GET exactly buffer_out_len bytes from the URL
+	//! GET exactly the bytes [targets] take from the URL, into them in order; a target without data skips its bytes
 	virtual HTTPRequestResult GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
 	                                          const HTTPReadConfig &read_config, idx_t file_offset,
-	                                          data_ptr_t buffer_out, idx_t buffer_out_len);
+	                                          std::span<const FileReadTarget> targets);
 	//! GET the complete file without a range
 	virtual HTTPRequestResult GetRequest(FileHandle &handle, string url, HTTPHeaders header_map,
 	                                     const HTTPReadConfig &read_config, CachedFileDownload &download);
 	virtual unique_ptr<HTTPResponse> DeleteRequest(FileHandle &handle, const string &url, HTTPHeaders header_map);
-	//! Fully download a file, or wait for an in-progress download of the same path
+	//! Fully download a file, or wait for an in-progress download into the same file state
 	unique_ptr<CachedFileHandle> FullDownload(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
 	                                          bool &should_write_cache);
 
@@ -226,11 +233,10 @@ protected:
 
 	//! Internal read helpers.
 	bool TryRangeRequest(FileHandle &handle, const string &url, const HTTPHeaders &header_map,
-	                     const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
-	                     idx_t buffer_out_len);
-	bool ReadAt(FileHandle &handle, data_ptr_t buffer, idx_t read_size, idx_t location,
+	                     const HTTPReadConfig &read_config, idx_t file_offset, std::span<const FileReadTarget> targets);
+	bool ReadAt(FileHandle &handle, std::span<const FileReadTarget> targets, idx_t location,
 	            const HTTPReadConfig &read_config);
-	void ReadAtWithFallback(FileHandle &handle, data_ptr_t buffer, idx_t read_size, idx_t location,
+	void ReadAtWithFallback(FileHandle &handle, std::span<const FileReadTarget> targets, idx_t location,
 	                        const HTTPReadConfig &read_config);
 
 	//! Resolve the transport URL and diagnostic path before sending a request.
@@ -255,8 +261,8 @@ protected:
 	                                       const HTTPSendCallback &send_request);
 	HTTPResultBase RunGetRangeRequest(HTTPFileHandle &handle, const HTTPRequestTarget &target,
 	                                  const HTTPHeaders &header_map, HTTPFSParams &http_params,
-	                                  const HTTPReadConfig &read_config, idx_t file_offset, data_ptr_t buffer_out,
-	                                  idx_t buffer_out_len, const HTTPSendCallback &send_request);
+	                                  const HTTPReadConfig &read_config, idx_t file_offset,
+	                                  std::span<const FileReadTarget> targets, const HTTPSendCallback &send_request);
 
 	//! Read consistency validation and stale metadata invalidation
 	virtual void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,

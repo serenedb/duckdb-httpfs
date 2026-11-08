@@ -81,7 +81,8 @@ TEST_CASE("HTTP request results retain their request snapshot", "[httpfs][reques
 		result = httpfs.GetRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), *download);
 	} else {
 		char buffer = '\0';
-		result = httpfs.GetRangeRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), 0, data_ptr_cast(&buffer), 1);
+		const FileReadTarget read_target {data_ptr_cast(&buffer), 1};
+		result = httpfs.GetRangeRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), 0, std::span(&read_target, 1));
 		CHECK(buffer == 'a');
 	}
 	REQUIRE(result.response);
@@ -338,7 +339,9 @@ static void RunFullDownloadSingleFlight(const string &client_implementation, boo
 	}
 	auto &hfh = handles[0]->Cast<HTTPFileHandle>();
 	auto &httpfs = hfh.file_system.Cast<HTTPFileSystem>();
-	auto cached_result = httpfs.GetRangeRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), 0, nullptr, 1);
+	const FileReadTarget probe {nullptr, 1};
+	auto cached_result =
+	    httpfs.GetRangeRequest(hfh, server.HTTPPath(), {}, hfh.GetReadConfig(), 0, std::span(&probe, 1));
 	CHECK(cached_result.range_not_supported);
 	CHECK_FALSE(cached_result.response);
 	auto observations = server.Observations();
@@ -651,10 +654,10 @@ TEST_CASE("HTTP GET failures retain their responses and leave output buffers unt
 			CHECK(download->Finalize(HTTPMetadataCacheEntry())->GetSize() == 0);
 		} else {
 			string buffer(4, '?');
-			response = httpfs
-			               .GetRangeRequest(hfh, server.HTTPPath(), headers, read_config, 0,
-			                                data_ptr_cast(buffer.data()), buffer.size())
-			               .response;
+			const FileReadTarget read_target {data_ptr_cast(buffer.data()), buffer.size()};
+			response =
+			    httpfs.GetRangeRequest(hfh, server.HTTPPath(), headers, read_config, 0, std::span(&read_target, 1))
+			        .response;
 			CHECK(buffer == "????");
 		}
 	} catch (std::exception &ex) {

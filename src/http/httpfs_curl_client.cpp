@@ -15,14 +15,19 @@
 
 namespace duckdb {
 
-static size_t RequestWriteCallback(void *contents, size_t size, size_t nmemb, void *userp) {
-	auto total_size = size * nmemb;
-	auto &result = *static_cast<string *>(userp);
-	result.append(char_ptr_cast(contents), total_size);
-	return total_size;
+static size_t ReadBody(char *buffer, size_t size, size_t nitems, void *userp) {
+	return static_cast<HTTPBodyReader *>(userp)->Read(data_ptr_cast(buffer), size * nitems);
 }
 
-static size_t RequestHeaderCallback(void *contents, size_t size, size_t nmemb, void *userp) {
+static int SeekBody(void *userp, curl_off_t offset, int origin) {
+	if (origin != SEEK_SET || offset < 0) {
+		return CURL_SEEKFUNC_CANTSEEK;
+	}
+	return static_cast<HTTPBodyReader *>(userp)->Seek(NumericCast<idx_t>(offset)) ? CURL_SEEKFUNC_OK
+	                                                                              : CURL_SEEKFUNC_FAIL;
+}
+
+static size_t RequestHeaderCallback(char *contents, size_t size, size_t nmemb, void *userp) {
 	auto total_size = size * nmemb;
 	string header(char_ptr_cast(contents), total_size);
 	auto &header_collection = *static_cast<vector<HTTPHeaders> *>(userp);
@@ -153,9 +158,6 @@ uint16_t CURLHandle::GetResponseCode() {
 	return NumericCast<uint16_t>(response_code);
 }
 
-CURLURLHandle::CURLURLHandle() : CURLURLHandle(curl_url()) {
-}
-
 CURLURLHandle::CURLURLHandle(CURLU *handle_p) : handle(handle_p) {
 	if (!handle) {
 		throw InternalException("Failed to initialize CURL URL");
@@ -255,7 +257,8 @@ private:
 		}
 
 		static void ConfigureTimeoutsAndCallbacks(HTTPFSCurlClient &client, const HTTPFSParams &params) {
-			client.curl->SetOption(CURLOPT_CONNECTTIMEOUT, params.timeout);
+			client.curl->SetOption(CURLOPT_CONNECTTIMEOUT_MS, NumericCast<long>(MinValue<uint64_t>(
+			                                                      params.connect_timeout_ms, params.timeout * 1000)));
 			client.curl->SetOption(CURLOPT_TIMEOUT, 0L);
 			client.curl->SetOption(CURLOPT_LOW_SPEED_LIMIT, 1024L);
 			client.curl->SetOption(CURLOPT_LOW_SPEED_TIME, params.timeout);
@@ -264,8 +267,8 @@ private:
 			client.curl->SetOption(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
 			client.curl->SetOption(CURLOPT_HEADERFUNCTION, RequestHeaderCallback);
 			client.curl->SetOption(CURLOPT_HEADERDATA, &client.request_info->header_collection);
-			client.curl->SetOption(CURLOPT_WRITEFUNCTION, RequestWriteCallback);
-			client.curl->SetOption(CURLOPT_WRITEDATA, &client.request_info->body);
+			client.curl->SetOption(CURLOPT_WRITEFUNCTION, BodyWriteCallback);
+			client.curl->SetOption(CURLOPT_WRITEDATA, &client);
 		}
 
 		static void ConfigureProxy(HTTPFSCurlClient &client, const HTTPFSParams &params) {
@@ -304,8 +307,8 @@ private:
 			try {
 				client.curl->SetOption(CURLOPT_HEADERFUNCTION, RequestHeaderCallback);
 				client.curl->SetOption(CURLOPT_HEADERDATA, &client.request_info->header_collection);
-				client.curl->SetOption(CURLOPT_WRITEFUNCTION, RequestWriteCallback);
-				client.curl->SetOption(CURLOPT_WRITEDATA, &client.request_info->body);
+				client.curl->SetOption(CURLOPT_WRITEFUNCTION, BodyWriteCallback);
+				client.curl->SetOption(CURLOPT_WRITEDATA, &client);
 			} catch (...) {
 				// Cleanup must not throw or leave callbacks pointing to this destroyed transfer.
 				client.curl.reset();
@@ -345,7 +348,7 @@ private:
 		}
 
 	private:
-		static size_t HeaderCallback(void *contents, size_t size, size_t nmemb, void *userp) {
+		static size_t HeaderCallback(char *contents, size_t size, size_t nmemb, void *userp) {
 			auto &state = *static_cast<GetTransferState *>(userp);
 			const auto total_size = RequestHeaderCallback(
 			    contents, size, nmemb, static_cast<void *>(&state.client.request_info->header_collection));
@@ -363,7 +366,7 @@ private:
 			return total_size;
 		}
 
-		static size_t WriteCallback(void *contents, size_t size, size_t nmemb, void *userp) {
+		static size_t WriteCallback(char *contents, size_t size, size_t nmemb, void *userp) {
 			auto &state = *static_cast<GetTransferState *>(userp);
 			const auto total_size = size * nmemb;
 			try {
@@ -384,7 +387,7 @@ private:
 				return stopped ? 0 : size;
 			}
 			if (!stream_content) {
-				client.request_info->body.append(char_ptr_cast(contents), size);
+				client.AppendBody(char_ptr_cast(contents), size);
 			} else if (client.request_info->response_code >= 400) {
 				// an error body is buffered for the message, not streamed: cap it, the content handler's own limit does
 				// not apply to it
@@ -448,7 +451,8 @@ private:
 	};
 
 public:
-	HTTPFSCurlClient(HTTPFSParams &http_params, const string &proto_host_port) : HTTPClient(proto_host_port) {
+	HTTPFSCurlClient(HTTPFSParams &http_params, const string &proto_host_port)
+	    : HTTPClient(proto_host_port), curl_base_url(NewBaseUrl()) {
 		auto result = curl_url_set(curl_base_url.Get(), CURLUPART_URL, proto_host_port.c_str(), 0);
 		if (result != CURLUE_OK) {
 			throw IOException("Failed to initialize curl URL: %s", curl_url_strerror(result));
@@ -503,53 +507,22 @@ public:
 			curl->SetOption(CURLOPT_URL, nullptr);
 			curl->SetOption(CURLOPT_CURLU, url.Get());
 			curl->SetOption(CURLOPT_HTTPHEADER, curl_headers.Get());
+			curl->SetOption(
+			    CURLOPT_TIMEOUT_MS,
+			    info.expected_bytes == 0 ? 0L : NumericCast<long>(info.params.BodyDeadlineMs(info.expected_bytes)));
 			GetTransferState transfer(*this, info);
 			res = curl->Execute();
+			curl->SetOption(CURLOPT_TIMEOUT_MS, 0L);
 			return transfer.Finish(res);
 		}
 	}
 
 	unique_ptr<HTTPResponse> Put(PutRequestInfo &info) override {
-		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
-		ResetRequestInfo();
-		if (state) {
-			state->RecordRequest(RequestType::PUT_REQUEST);
-			state->RecordBytesSent(info.buffer_in_len);
-		}
+		return SendBody(info, "PUT");
+	}
 
-		auto curl_headers = TransformHeadersCurl(info.headers);
-		if (!info.headers.HasHeader("Content-Type")) {
-			curl_headers.Add("Content-Type: " + info.content_type);
-		}
-		// transform parameters
-		request_info->url = info.url;
-
-		CURLcode res;
-		{
-			CURLURLHandle url(curl_base_url);
-			SetRequestURL(url, info.url, info.path);
-
-			curl->SetOption(CURLOPT_URL, nullptr);
-			curl->SetOption(CURLOPT_CURLU, url.Get());
-
-			// Perform PUT
-			curl->SetOption(CURLOPT_CUSTOMREQUEST, "PUT");
-			// Include PUT body
-			curl->SetOption(CURLOPT_POSTFIELDS, const_char_ptr_cast(info.buffer_in));
-			curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, NumericCast<curl_off_t>(info.buffer_in_len));
-
-			// Apply headers
-			curl->SetOption(CURLOPT_HTTPHEADER, curl_headers.Get());
-
-			res = curl->Execute();
-			curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
-			curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
-			curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0));
-		}
-
-		request_info->response_code = curl->GetResponseCode();
-
-		return TransformBufferedResponseCurl(res);
+	unique_ptr<HTTPResponse> Patch(PatchRequestInfo &info) override {
+		return SendBody(info, "PATCH");
 	}
 
 	unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
@@ -732,6 +705,65 @@ public:
 	}
 
 private:
+	unique_ptr<HTTPResponse> SendBody(BodyRequestInfo &info, const char *method) {
+		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+		ResetRequestInfo();
+		if (state) {
+			state->RecordRequest(info.type);
+			state->RecordBytesSent(info.buffer_in_len);
+		}
+
+		auto curl_headers = TransformHeadersCurl(info.headers);
+		if (!info.headers.HasHeader("Content-Type")) {
+			curl_headers.Add("Content-Type: " + info.content_type);
+		}
+		const bool pieced = !info.pieces.empty();
+		// transform parameters
+		request_info->url = info.url;
+
+		CURLcode res;
+		{
+			CURLURLHandle url(curl_base_url);
+			SetRequestURL(url, info.url, info.path);
+
+			curl->SetOption(CURLOPT_URL, nullptr);
+			curl->SetOption(CURLOPT_CURLU, url.Get());
+
+			curl->SetOption(CURLOPT_CUSTOMREQUEST, method);
+			HTTPBodyReader reader(info.pieces);
+			if (pieced) {
+				curl->SetOption(CURLOPT_POST, 1L);
+				curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
+				curl->SetOption(CURLOPT_READFUNCTION, ReadBody);
+				curl->SetOption(CURLOPT_READDATA, &reader);
+				curl->SetOption(CURLOPT_SEEKFUNCTION, SeekBody);
+				curl->SetOption(CURLOPT_SEEKDATA, &reader);
+			} else {
+				curl->SetOption(CURLOPT_POSTFIELDS, const_char_ptr_cast(info.buffer_in));
+			}
+			curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, NumericCast<curl_off_t>(info.buffer_in_len));
+
+			// Apply headers
+			curl->SetOption(CURLOPT_HTTPHEADER, curl_headers.Get());
+
+			res = curl->Execute();
+			curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
+			curl->SetOption(CURLOPT_POSTFIELDS, nullptr);
+			curl->SetOption(CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(0));
+			if (pieced) {
+				curl->SetOption(CURLOPT_POST, 0L);
+				curl->SetOption(CURLOPT_READFUNCTION, nullptr);
+				curl->SetOption(CURLOPT_READDATA, nullptr);
+				curl->SetOption(CURLOPT_SEEKFUNCTION, nullptr);
+				curl->SetOption(CURLOPT_SEEKDATA, nullptr);
+			}
+		}
+
+		request_info->response_code = curl->GetResponseCode();
+
+		return TransformBufferedResponseCurl(res);
+	}
+
 	static void SetRequestURL(CURLURLHandle &url, const string &request_url, const string &request_path) {
 		// A leading '//' is a network-path reference to the URL API, so set the complete URL in that case.
 		const auto &url_part = StringUtil::StartsWith(request_path, "//") ? request_url : request_path;
@@ -800,6 +832,9 @@ private:
 			response->request_error = {
 			    ClassifyRequestError(res),
 			    HTTPFSUtil::DescribeRequestError(curl_easy_strerror(res), static_cast<int>(os_errno))};
+			long request_size = 0; // NOLINT(google-runtime-int): required by curl_easy_getinfo
+			response->unsent =
+			    curl_easy_getinfo(*curl, CURLINFO_REQUEST_SIZE, &request_size) == CURLE_OK && request_size == 0;
 			return response;
 		}
 		if (request_info->response_code == 0) {
@@ -811,7 +846,7 @@ private:
 			return response;
 		}
 		if (include_body) {
-			response->body = request_info->body;
+			response->body = std::move(request_info->body);
 		}
 		response->url = request_info->url;
 		response->reason = HTTPUtil::GetStatusMessage(status_code);
@@ -825,11 +860,30 @@ private:
 	}
 
 	unique_ptr<HTTPResponse> TransformBufferedResponseCurl(CURLcode res) {
+		const auto bytes_received = request_info->body.size();
 		auto response = TransformResponseCurl(res);
 		if (state) {
-			state->RecordBytesReceived(request_info->body.size());
+			state->RecordBytesReceived(bytes_received);
 		}
 		return response;
+	}
+
+	static size_t BodyWriteCallback(char *contents, size_t size, size_t nmemb, void *userp) {
+		auto total_size = size * nmemb;
+		static_cast<HTTPFSCurlClient *>(userp)->AppendBody(char_ptr_cast(contents), total_size);
+		return total_size;
+	}
+
+	void AppendBody(const char *data, idx_t size) {
+		auto &body = request_info->body;
+		if (body.empty()) {
+			curl_off_t content_length = -1;
+			if (curl_easy_getinfo(*curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &content_length) == CURLE_OK &&
+			    content_length > 0) {
+				body.reserve(NumericCast<idx_t>(content_length));
+			}
+		}
+		body.append(data, size);
 	}
 
 	static void InitCurlGlobal() {
@@ -842,6 +896,11 @@ private:
 			}
 		}
 		++state.client_count;
+	}
+
+	static CURLU *NewBaseUrl() {
+		InitCurlGlobal();
+		return curl_url();
 	}
 
 	static void DestroyCurlGlobal() {

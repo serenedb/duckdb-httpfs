@@ -110,40 +110,40 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunGetRequest(HTTPFileHandle &hfh, cons
 struct HTTPRangeRequestContext {
 public:
 	HTTPRangeRequestContext(HTTPFileHandle &handle_p, string display_url_p, string range_expression_p,
-	                        data_ptr_t buffer_out_p, idx_t buffer_out_len_p, RangeRequestState::Guard range_request_p,
+	                        std::span<const FileReadTarget> targets, optional_ptr<FileReadProgress> progress,
+	                        RangeRequestState::Guard range_request_p,
 	                        std::function<void(const HTTPResponse &)> validate_response_p)
 	    : handle(handle_p), display_url(std::move(display_url_p)), range_expression(std::move(range_expression_p)),
-	      buffer_out(buffer_out_p), buffer_out_len(buffer_out_len_p), range_request(std::move(range_request_p)),
+	      writer(targets, progress), range_request(std::move(range_request_p)),
 	      validate_response(std::move(validate_response_p)) {
+		for (auto &target : targets) {
+			buffer_out = buffer_out || target.data;
+		}
 	}
 
 public:
 	bool HandleResponse(const HTTPResponse &response) {
+		writer.Reset();
 		if (static_cast<int>(response.status) >= 300) {
 			return true;
 		}
 
-		out_offset = 0;
 		validate_response(response);
 		if (!ValidateContentLength(response)) {
 			return false;
 		}
 		if (response.status == HTTPStatusCode::PartialContent_206) {
 			range_request.MarkSupported();
+			writer.Publish();
 		}
 		return true;
 	}
 
 	bool HandleContent(const_data_ptr_t data, idx_t data_length) {
-		if (!buffer_out) {
-			return true;
-		}
-		if (out_offset > buffer_out_len || data_length > buffer_out_len - out_offset) {
+		if (buffer_out && !writer.Write(data, data_length)) {
 			throw HTTPException("Server sent back more data than expected, `SET force_download=true` might "
 			                    "help in this case");
 		}
-		memcpy(buffer_out + out_offset, data, data_length);
-		out_offset += data_length;
 		return true;
 	}
 
@@ -173,7 +173,7 @@ private:
 		}
 		try {
 			auto content_length = NumericCast<idx_t>(stoull(response.GetHeaderValue("Content-Length")));
-			if (content_length == buffer_out_len) {
+			if (content_length == writer.Capacity()) {
 				return true;
 			}
 			range_request_not_supported = true;
@@ -187,12 +187,12 @@ private:
 
 	void ValidateReadLength(const unique_ptr<HTTPResponse> &response) const {
 		if (!response || response->HasRequestError() || !response->Success() || !buffer_out ||
-		    out_offset == buffer_out_len) {
+		    writer.Written() == writer.Capacity()) {
 			return;
 		}
 		throw IOException("Short read for HTTP GET to '%s': requested range %s (%llu bytes), but received %llu bytes",
-		                  display_url, range_expression, static_cast<uint64_t>(buffer_out_len),
-		                  static_cast<uint64_t>(out_offset));
+		                  display_url, range_expression, static_cast<uint64_t>(writer.Capacity()),
+		                  static_cast<uint64_t>(writer.Written()));
 	}
 
 	static bool IsSuccessfulResponse(const unique_ptr<HTTPResponse> &response) {
@@ -205,7 +205,7 @@ private:
 		const auto elapsed_nanos =
 		    TimePoint::ElapsedNanos(request.request_monotonic_start, request.request_monotonic_end);
 		const double total_seconds = elapsed_nanos > 0 ? static_cast<double>(elapsed_nanos) / 1e9 : 0;
-		const idx_t bytes = request.bytes_received != 0 ? request.bytes_received : buffer_out_len;
+		const idx_t bytes = request.bytes_received != 0 ? request.bytes_received : writer.Capacity();
 		handle.RecordNetworkSample(total_seconds, bytes, request.have_time_to_fst_byte, request.time_to_fst_byte_sec);
 	}
 
@@ -213,19 +213,20 @@ private:
 	HTTPFileHandle &handle;
 	const string display_url;
 	const string range_expression;
-	data_ptr_t buffer_out;
-	const idx_t buffer_out_len;
+	//! Whether any target takes the bytes it covers rather than skipping them
+	bool buffer_out = false;
+	FileReadTargetWriter writer;
 	RangeRequestState::Guard range_request;
 	std::function<void(const HTTPResponse &)> validate_response;
-	idx_t out_offset = 0;
 	bool range_request_not_supported = false;
 };
 
 HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTTPRequestTarget &target,
                                                   const HTTPHeaders &header_map, HTTPFSParams &http_params,
                                                   const HTTPReadConfig &read_config, idx_t file_offset,
-                                                  data_ptr_t buffer_out, idx_t buffer_out_len,
+                                                  std::span<const FileReadTarget> targets,
                                                   const HTTPSendCallback &send_request) {
+	const auto buffer_out_len = FileReadTarget::TotalSize(targets);
 	auto range_expr = "bytes=" + to_string(file_offset) + "-" + to_string(file_offset + buffer_out_len - 1);
 	auto request_headers = header_map;
 	request_headers.Set("Range", range_expr);
@@ -240,7 +241,7 @@ HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTT
 	}
 
 	const auto request_time = Timestamp::GetCurrentTimestamp();
-	HTTPRangeRequestContext context(hfh, target.display_url, range_expr, buffer_out, buffer_out_len,
+	HTTPRangeRequestContext context(hfh, target.display_url, range_expr, targets, read_config.progress,
 	                                std::move(range_request), [&](const HTTPResponse &response) {
 		                                ValidateResponseVersion(hfh, target, read_config, response);
 		                                hfh.ApplyCachePolicy(response, request_time, Timestamp::GetCurrentTimestamp());
@@ -251,6 +252,7 @@ HTTPResultBase HTTPFileSystem::RunGetRangeRequest(HTTPFileHandle &hfh, const HTT
 	    [&](const_data_ptr_t data, idx_t data_length) { return context.HandleContent(data, data_length); });
 
 	get_request.try_request = true;
+	get_request.expected_bytes = buffer_out_len;
 	return context.Finalize(send_request(get_request), get_request);
 }
 
@@ -291,6 +293,8 @@ const char *HTTPFSUtil::GetRequestMethod(RequestType request_type) {
 		return "POST";
 	case RequestType::OPTIONS_REQUEST:
 		return "OPTIONS";
+	case RequestType::PATCH_REQUEST:
+		return "PATCH";
 	}
 	throw InternalException("Unsupported HTTP request type");
 }
@@ -397,14 +401,14 @@ HTTPRequestResult HTTPFileSystem::GetRequest(FileHandle &handle, string url, HTT
 
 HTTPRequestResult HTTPFileSystem::GetRangeRequest(FileHandle &handle, string url, HTTPHeaders header_map,
                                                   const HTTPReadConfig &read_config, idx_t file_offset,
-                                                  data_ptr_t buffer_out, idx_t buffer_out_len) {
+                                                  std::span<const FileReadTarget> targets) {
 	auto &hfh = handle.Cast<HTTPFileHandle>();
 	auto target = ResolveRequestTarget(handle, url);
 	auto captured = hfh.request_session->Capture();
 	auto session_request = captured.snapshot->CreateRequest(std::move(header_map));
-	auto result = RunGetRangeRequest(hfh, target, session_request.headers, *session_request.params, read_config,
-	                                 file_offset, buffer_out, buffer_out_len,
-	                                 [&](BaseRequest &request) { return hfh.request_session->Request(request); });
+	auto result =
+	    RunGetRangeRequest(hfh, target, session_request.headers, *session_request.params, read_config, file_offset,
+	                       targets, [&](BaseRequest &request) { return hfh.request_session->Request(request); });
 	return {std::move(result), std::move(captured), std::move(target.display_url)};
 }
 
