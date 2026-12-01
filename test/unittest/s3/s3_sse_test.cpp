@@ -32,6 +32,11 @@ static constexpr const char *URL_SSE_C_KEY_ENCODED = "NGC%2BMSAeaf7aoO7ouZl%2FXH
 static constexpr const char *SSE_C_ALGORITHM_HEADER = "x-amz-server-side-encryption-customer-algorithm";
 static constexpr const char *SSE_C_KEY_HEADER = "x-amz-server-side-encryption-customer-key";
 static constexpr const char *SSE_C_KEY_MD5_HEADER = "x-amz-server-side-encryption-customer-key-md5";
+static constexpr const char *COPY_SOURCE_SSE_C_ALGORITHM_HEADER =
+    "x-amz-copy-source-server-side-encryption-customer-algorithm";
+static constexpr const char *COPY_SOURCE_SSE_C_KEY_HEADER = "x-amz-copy-source-server-side-encryption-customer-key";
+static constexpr const char *COPY_SOURCE_SSE_C_KEY_MD5_HEADER =
+    "x-amz-copy-source-server-side-encryption-customer-key-md5";
 
 static string RequireQueryError(Connection &con, const string &query) {
 	auto result = con.Query(query);
@@ -272,6 +277,53 @@ SELECT count(*) FROM duckdb_logs_parsed('HTTP')
 WHERE request.headers['%s'] = 'redacted'
 )",
 	                                           SSE_C_KEY_HEADER)) > 0);
+}
+
+static void RunSSECustomerCopy(const string &client_implementation) {
+	MockS3ServerConfig config;
+	config.use_ssl = true;
+	config.auth.stale_key_id = "NEVER_STALE";
+	config.sse_customer.accepted_keys = {SSE_C_KEY};
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	S3TestHelper::LoadExtension(db);
+	ConfigureClient(con, client_implementation);
+	const auto endpoint = "https://" + server.Endpoint();
+	CreateSSESecret(con, "sse_target", S3TestHelper::S3_PATH, endpoint);
+	CreateSSESecret(con, "sse_source", "s3://refresh-bucket/source.bin", endpoint, REFRESHED_SSE_C_KEY);
+	S3TestHelper::RequireQueryOk(con, "SET redact_http_logs=false");
+	S3TestHelper::RequireQueryOk(con, "CALL enable_logging('HTTP')");
+
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	FileSystem::GetFileSystem(*con.context).CopyFile("s3://refresh-bucket/source.bin", S3TestHelper::S3_PATH);
+	S3TestHelper::RequireQueryOk(con, "COMMIT");
+
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(observations.size() == 1);
+	auto &copy = observations[0];
+	REQUIRE(copy.method == "PUT");
+	RequireSSECustomerHeaders(copy, SSE_C_KEY_MD5);
+	REQUIRE(MockS3HeaderValues(copy, "x-amz-copy-source") == vector<string> {"/refresh-bucket/source.bin"});
+	REQUIRE(MockS3HeaderValues(copy, COPY_SOURCE_SSE_C_ALGORITHM_HEADER) == vector<string> {"AES256"});
+	REQUIRE(MockS3HeaderValues(copy, COPY_SOURCE_SSE_C_KEY_HEADER) == vector<string> {"redacted"});
+	REQUIRE(MockS3HeaderValues(copy, COPY_SOURCE_SSE_C_KEY_MD5_HEADER) == vector<string> {REFRESHED_SSE_C_KEY_MD5});
+	auto signed_headers = SignedHeaders(copy);
+	REQUIRE(CountValue(signed_headers, "x-amz-copy-source") == 1);
+	REQUIRE(CountValue(signed_headers, COPY_SOURCE_SSE_C_KEY_HEADER) == 1);
+
+	for (const auto key : {SSE_C_KEY, REFRESHED_SSE_C_KEY}) {
+		REQUIRE(QueryCount(con, StringUtil::Format("SELECT count(*) FROM duckdb_logs WHERE contains(message, '%s')",
+		                                           key)) == 0);
+	}
+	REQUIRE(QueryCount(con, StringUtil::Format(R"(
+SELECT count(*) FROM duckdb_logs_parsed('HTTP')
+WHERE request.headers['%s'] = 'redacted' AND request.headers['%s'] = 'redacted'
+	AND request.headers['x-amz-copy-source'] = '/refresh-bucket/source.bin'
+)",
+	                                           SSE_C_KEY_HEADER, COPY_SOURCE_SSE_C_KEY_HEADER)) == 1);
 }
 
 static void RunSSECustomerAlias(const string &client_implementation) {
@@ -653,6 +705,14 @@ TEST_CASE("S3 SSE-C keys can be passed per URL as a query parameter", "[httpfs][
 	for (const auto client_implementation : {"curl"}) {
 		DYNAMIC_SECTION(client_implementation) {
 			RunSSECustomerUrlParameter(client_implementation);
+		}
+	}
+}
+
+TEST_CASE("S3 SSE-C copies keep the copy source key out of HTTP logs", "[httpfs][s3][sse-c][copy]") {
+	for (const auto client_implementation : {"curl"}) {
+		DYNAMIC_SECTION(client_implementation) {
+			RunSSECustomerCopy(client_implementation);
 		}
 	}
 }

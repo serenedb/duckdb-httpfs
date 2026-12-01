@@ -48,7 +48,8 @@ enum class S3RequestOperation : uint8_t {
 	CREATE_MULTIPART_UPLOAD,
 	UPLOAD_PART,
 	COMPLETE_MULTIPART_UPLOAD,
-	ABORT_MULTIPART_UPLOAD
+	ABORT_MULTIPART_UPLOAD,
+	COPY_OBJECT
 };
 enum class S3ReceivedResponseAction : uint8_t { ACCEPT, RETRY_FRESH_CONNECTION };
 //! Which responses show that S3 throttled a request, which is then sent again with core's throttled retries
@@ -110,6 +111,8 @@ public:
 	//! The original file and all its options, including the secret selected for credential refresh.
 	OpenFileInfo file;
 	weak_ptr<ClientContext> client_context;
+	//! Reloads the secret of a handle opened outside a client context
+	weak_ptr<DatabaseInstance> database;
 	bool credential_refresh_enabled;
 	bool region_redirected;
 	idx_t credential_generation;
@@ -144,6 +147,8 @@ struct S3RequestSpec {
 	string content_md5;
 	HTTPObjectVersion object_version;
 	HTTPReadCondition read_condition;
+	//! Headers added to the request before it is signed
+	HTTPHeaders extra_headers;
 };
 
 struct S3RequestData {
@@ -170,13 +175,12 @@ private:
 
 struct S3RequestUtil {
 	static const S3RequestOperationInfo &GetOperationInfo(S3RequestOperation operation);
-	static HTTPHeaders CreateHeaders(EncryptionUtil &encryption_util, const ParsedS3Url &parsed_url,
-	                                 S3RequestOperation operation, const S3RequestQuery &query,
-	                                 const S3AuthParams &auth_params, string date_now = "", string datetime_now = "",
-	                                 string payload_hash = "", string content_type = "", string content_md5 = "",
-	                                 const HTTPConfiguredHeaders &configured_headers = {},
-	                                 const HTTPReadCondition &read_condition = {},
-	                                 optional_ptr<DatabaseInstance> database = nullptr);
+	static HTTPHeaders
+	CreateHeaders(EncryptionUtil &encryption_util, const ParsedS3Url &parsed_url, S3RequestOperation operation,
+	              const S3RequestQuery &query, const S3AuthParams &auth_params, string date_now = "",
+	              string datetime_now = "", string payload_hash = "", string content_type = "", string content_md5 = "",
+	              const HTTPConfiguredHeaders &configured_headers = {}, const HTTPReadCondition &read_condition = {},
+	              optional_ptr<DatabaseInstance> database = nullptr, const HTTPHeaders &extra_headers = {});
 	static string GetPayloadHash(EncryptionUtil &encryption_util, const_data_ptr_t buffer, idx_t buffer_len);
 	static bool IsRequestTimeout(const HTTPResponse &response);
 	static bool IsRetryableReceivedResponse(const HTTPResponse &response);

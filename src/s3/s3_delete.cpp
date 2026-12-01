@@ -89,6 +89,7 @@ static void AddDeleteHTTPHash(hash_t &result, const S3RefreshableHTTPParams &htt
 }
 
 void S3FileSystem::RemoveFile(Context &context, const string &path) {
+	EraseGlobalCacheEntry(path);
 	FileLookupInfo info = {path};
 	auto auth_params = S3AuthResolver::Resolve(context, info);
 	auto session = S3RequestExecutor::CreateSession(context, info.file, auth_params);
@@ -309,6 +310,7 @@ void S3FileSystem::RemoveFiles(const vector<string> &paths, Context &context, co
 			throw NotImplementedException("%s is only supported for reading",
 			                              S3Provider::GetVersionParameterName(parsed_url.GetObjectVersion().GetType()));
 		}
+		EraseGlobalCacheEntry(path);
 
 		S3DeleteBatchUrlInfo url_info = {parsed_url.GetPrefix(), parsed_url.GetBucketHTTPUrl(), auth_params};
 		auto refreshable_http_params = S3RequestExecutor::ReadRefreshableHTTPParams(
@@ -368,11 +370,14 @@ void S3FileSystem::RemoveFiles(const vector<string> &paths, Context &context, co
 	}
 }
 
-void S3FileSystem::RemoveDirectory(Context &context, const string &path) {
+void S3FileSystem::RemoveDirectory(Context &context, const string &directory) {
 	const auto options = S3AuthResolveOptions::ForOperation(context);
 	vector<string> files_to_remove;
-	ListFilesExtended(
-	    path, [&](OpenFileInfo &file) { files_to_remove.push_back(JoinPath(path, file.path)); }, context, options);
+	ListFilesOptions recursive;
+	recursive.recursive = true;
+	ListDirectory(
+	    context, directory, [&](OpenFileInfo &, const string &url) { files_to_remove.push_back(url); }, recursive,
+	    options, true);
 
 	RemoveFiles(files_to_remove, context, options);
 }

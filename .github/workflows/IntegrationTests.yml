@@ -18,6 +18,8 @@ jobs:
       AWS_SECRET_ACCESS_KEY: minio_duckdb_user_password
       DUCKDB_S3_ENDPOINT: duckdb-minio.com:9000
       DUCKDB_S3_USE_SSL: false
+      SDB_S3_ENDPOINT: duckdb-minio.com:9000
+      SDB_S3_USE_SSL: false
       HTTP_PROXY_PUBLIC: localhost:3128
       TEST_PERSISTENT_SECRETS_AVAILABLE: true
       CORE_EXTENSIONS: "parquet;json;tpch"

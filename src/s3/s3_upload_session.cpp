@@ -5,9 +5,12 @@
 #include "s3/s3_xml_response.hpp"
 #include "s3/s3fs.hpp"
 
+#include "duckdb/common/bswap.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/blob.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 
 #include <cstring>
 
@@ -24,7 +27,42 @@ static ErrorData AddFailureContext(const ErrorData &error, const string &context
 	return ErrorData(Exception(error.ExtraInfo(), error.Type(), error.RawMessage() + "\n\n" + context));
 }
 
+static void VerifyCreated(const S3UploadConfig &config, const HTTPResponse &response, const string &display_url) {
+	if (config.exclusive && response.status == HTTPStatusCode::PreconditionFailed_412) {
+		throw IOException("Cannot create file \"%s\": File exists", display_url);
+	}
+}
+
 } // namespace
+
+class S3UploadSession::PartUploadTask : public BaseExecutorTask {
+public:
+	PartUploadTask(TaskExecutor &executor, S3UploadSession &session_p, PreparedPart part_p)
+	    : BaseExecutorTask(executor), session(session_p), part(std::move(part_p)) {
+	}
+
+	void ExecuteTask() override {
+		session.UploadInBackground(part);
+	}
+
+	void Cancel() override {
+		try {
+			session.LatchFailure(ErrorData(IOException("S3 upload of part %llu of \"%s\" was dropped before it ran",
+			                                           part.part_number, session.GetDisplayPath())),
+			                     FailureDisposition::DEFINITIVE);
+		} catch (...) { // NOLINT
+		}
+		session.FinishBackgroundUpload();
+	}
+
+	string TaskType() const override {
+		return "S3PartUploadTask";
+	}
+
+private:
+	S3UploadSession &session;
+	PreparedPart part;
+};
 
 S3UploadSession::WriteClaim::WriteClaim(S3UploadSession &session_p) : session(session_p) {
 }
@@ -78,12 +116,16 @@ void S3UploadSession::ThrowFailure(const FailureSnapshot &failure) {
 void S3UploadSession::BeginWriteOperation() DUCKDB_EXCLUDES(state_lock) {
 	FailureSnapshot failure;
 	const char *error_message = nullptr;
+	AwaitFailedUploads();
 	{
 		annotated_unique_lock<annotated_mutex> guard(state_lock);
 		auto settled = [&]() DUCKDB_NO_THREAD_SAFETY_ANALYSIS {
 			return !primary_failure.primary_error || cleanup_state == CleanupState::COMPLETE;
 		};
-		state_lock.Await(absl::Condition(&settled));
+		if (!settled()) {
+			TaskScheduler::BlockingScope blocking;
+			state_lock.Await(absl::Condition(&settled));
+		}
 		if (primary_failure.primary_error) {
 			failure = CaptureFailure();
 		} else if (lifecycle_state == LifecycleState::ABORTING || lifecycle_state == LifecycleState::ABORTED) {
@@ -111,12 +153,16 @@ unique_ptr<S3UploadSession::BufferedPart> S3UploadSession::BeginFinalize(bool &a
 	FailureSnapshot failure;
 	unique_ptr<BufferedPart> result;
 	already_finalized = false;
+	AwaitFailedUploads();
 	{
 		annotated_unique_lock<annotated_mutex> guard(state_lock);
 		auto settled = [&]() DUCKDB_NO_THREAD_SAFETY_ANALYSIS {
 			return !primary_failure.primary_error || cleanup_state == CleanupState::COMPLETE;
 		};
-		state_lock.Await(absl::Condition(&settled));
+		if (!settled()) {
+			TaskScheduler::BlockingScope blocking;
+			state_lock.Await(absl::Condition(&settled));
+		}
 		if (primary_failure.primary_error) {
 			failure = CaptureFailure();
 		} else if (lifecycle_state == LifecycleState::ABORTING || lifecycle_state == LifecycleState::ABORTED) {
@@ -184,48 +230,65 @@ void S3UploadSession::LatchFailure(ErrorData error, FailureDisposition dispositi
 
 void S3UploadSession::ReleaseOperation() DUCKDB_EXCLUDES(state_lock) {
 	shared_ptr<const string> upload_id;
-	bool cleanup_owner = false;
 	FailureSnapshot failure;
 	{
-		annotated_unique_lock<annotated_mutex> guard(state_lock);
+		annotated_lock_guard<annotated_mutex> guard(state_lock);
 		D_ASSERT(active_operations > 0);
-		active_operations--;
 		if (!primary_failure.primary_error) {
+			active_operations--;
 			return;
 		}
-
-		if (active_operations == 0 && cleanup_state == CleanupState::NONE) {
-			if (failure_disposition == FailureDisposition::DEFINITIVE && multipart_upload_id && !abort_suppressed) {
-				cleanup_state = CleanupState::IN_PROGRESS;
-				upload_id = multipart_upload_id;
-				cleanup_owner = true;
-			} else {
-				cleanup_state = CleanupState::COMPLETE;
-			}
-		}
+	}
+	// still counted as active, so that no part claims the cleanup before this operation does
+	AwaitBackgroundUploads();
+	{
+		annotated_unique_lock<annotated_mutex> guard(state_lock);
+		active_operations--;
+		upload_id = ClaimCleanup();
 		auto cleaned_up = [&]() DUCKDB_NO_THREAD_SAFETY_ANALYSIS {
-			return cleanup_owner || cleanup_state == CleanupState::COMPLETE;
+			return upload_id || cleanup_state == CleanupState::COMPLETE;
 		};
-		state_lock.Await(absl::Condition(&cleaned_up));
-		if (!cleanup_owner) {
+		if (!cleaned_up()) {
+			TaskScheduler::BlockingScope blocking;
+			state_lock.Await(absl::Condition(&cleaned_up));
+		}
+		if (!upload_id) {
 			failure = CaptureFailure();
 		}
 	}
 
-	shared_ptr<const ErrorData> abort_error;
-	if (cleanup_owner) {
-		D_ASSERT(upload_id);
-		abort_error = AbortMultipartUpload(*upload_id);
-		{
-			annotated_lock_guard<annotated_mutex> guard(state_lock);
-			if (abort_error && !primary_failure.abort_error) {
-				primary_failure.abort_error = std::move(abort_error);
-			}
-			cleanup_state = CleanupState::COMPLETE;
-			failure = CaptureFailure();
-		}
+	if (upload_id) {
+		RunCleanup(*upload_id);
+		annotated_lock_guard<annotated_mutex> guard(state_lock);
+		failure = CaptureFailure();
 	}
 	ThrowFailure(failure);
+}
+
+shared_ptr<const string> S3UploadSession::ClaimCleanup() DUCKDB_REQUIRES(state_lock) {
+	if (!primary_failure.primary_error || active_operations != 0 || parts_in_flight != 0 ||
+	    cleanup_state != CleanupState::NONE) {
+		return nullptr;
+	}
+	if (failure_disposition != FailureDisposition::DEFINITIVE || !multipart_upload_id || abort_suppressed) {
+		cleanup_state = CleanupState::COMPLETE;
+		return nullptr;
+	}
+	cleanup_state = CleanupState::IN_PROGRESS;
+	return multipart_upload_id;
+}
+
+void S3UploadSession::RunCleanup(const string &upload_id) noexcept DUCKDB_EXCLUDES(state_lock) {
+	shared_ptr<const ErrorData> abort_error;
+	try {
+		abort_error = AbortMultipartUpload(upload_id);
+	} catch (...) { // NOLINT
+	}
+	annotated_lock_guard<annotated_mutex> guard(state_lock);
+	if (abort_error && !primary_failure.abort_error) {
+		primary_failure.abort_error = std::move(abort_error);
+	}
+	cleanup_state = CleanupState::COMPLETE;
 }
 
 void S3UploadSession::FailOperation(ErrorData error, FailureDisposition disposition) DUCKDB_EXCLUDES(state_lock) {
@@ -257,39 +320,91 @@ shared_ptr<const ErrorData> S3UploadSession::AbortMultipartUpload(const string &
 	}
 }
 
+std::span<const HTTPBodyPiece> S3UploadSession::BufferedPart::Body(HTTPBodyPiece &whole) {
+	if (Held()) {
+		return pieces;
+	}
+	whole = {Ptr(), size};
+	return {&whole, 1};
+}
+
+void S3UploadSession::AppendHeldPiece(PreparedWrite &write, const_data_ptr_t data, idx_t size,
+                                      absl::crc32c_t piece_checksum, unique_ptr<FileWriteHold> hold)
+    DUCKDB_REQUIRES(state_lock) {
+	if (size == 0) {
+		return;
+	}
+	if (buffered_part && buffered_part->size >= config.TargetPartSize(upload_parts.size())) {
+		ReservePart(write, std::move(buffered_part));
+	}
+	if (!buffered_part) {
+		buffered_part = make_uniq<BufferedPart>();
+	}
+	buffered_part->pieces.push_back({data, size});
+	buffered_part->holds.push_back(std::move(hold));
+	buffered_part->checksum = absl::ConcatCrc32c(buffered_part->checksum, piece_checksum, size);
+	buffered_part->size += size;
+}
+
+unique_ptr<S3UploadSession::BufferedPart> S3UploadSession::CopyHeldPart(const BufferedPart &held)
+    DUCKDB_REQUIRES(state_lock) {
+	auto copy = AllocateBufferedPart(MaxValue(held.size, config.TargetPartSize(upload_parts.size())));
+	for (auto &piece : held.pieces) {
+		memcpy(copy->Ptr() + copy->size, piece.data, piece.size);
+		copy->size += piece.size;
+	}
+	copy->checksum = held.checksum;
+	return copy;
+}
+
 unique_ptr<S3UploadSession::BufferedPart> S3UploadSession::AllocateBufferedPart(idx_t capacity) {
 	auto buffer = s3fs.get().GetBufferManager().Allocate(MemoryTag::EXTENSION, capacity);
 	return make_uniq<BufferedPart>(std::move(buffer), capacity);
 }
 
-idx_t S3UploadSession::AppendToBufferedPart(BufferedPart &buffered_part_p, const_data_ptr_t data, idx_t size) {
+idx_t S3UploadSession::AppendToBufferedPart(BufferedPart &buffered_part_p, const_data_ptr_t data, idx_t size) const {
 	D_ASSERT(buffered_part_p.size < buffered_part_p.capacity);
 	auto copy_size = MinValue<idx_t>(size, buffered_part_p.capacity - buffered_part_p.size);
-	memcpy(buffered_part_p.Ptr() + buffered_part_p.size, data, copy_size);
+	auto target = buffered_part_p.Ptr() + buffered_part_p.size;
+	if (config.checksum) {
+		buffered_part_p.checksum = absl::MemcpyCrc32c(target, data, copy_size, buffered_part_p.checksum);
+	} else {
+		memcpy(target, data, copy_size);
+	}
 	buffered_part_p.size += copy_size;
 	return copy_size;
 }
 
 void S3UploadSession::ReservePart(PreparedWrite &write, const_data_ptr_t data, idx_t size) DUCKDB_REQUIRES(state_lock) {
-	if (!config.HasPartCapacity(part_etags.size())) {
+	if (!config.HasPartCapacity(upload_parts.size())) {
 		throw IOException("S3 upload exceeds the configured maximum of %llu multipart parts", config.max_parts);
 	}
-	auto part_number = part_etags.size() + 1;
-	part_etags.emplace_back();
-	write.parts.emplace_back(part_number, data, size);
+	absl::crc32c_t part_checksum {0};
+	if (config.checksum) {
+		part_checksum = absl::ComputeCrc32c(absl::string_view(const_char_ptr_cast(data), size));
+		checksum = absl::ConcatCrc32c(checksum, part_checksum, size);
+	}
+	auto part_number = upload_parts.size() + 1;
+	upload_parts.emplace_back();
+	write.parts.emplace_back(part_number, data, size, part_checksum);
 }
 
 void S3UploadSession::ReservePart(PreparedWrite &write, unique_ptr<BufferedPart> buffered_part_p)
     DUCKDB_REQUIRES(state_lock) {
-	if (!config.HasPartCapacity(part_etags.size())) {
+	if (!config.HasPartCapacity(upload_parts.size())) {
 		throw IOException("S3 upload exceeds the configured maximum of %llu multipart parts", config.max_parts);
 	}
-	auto part_number = part_etags.size() + 1;
-	part_etags.emplace_back();
+	if (config.checksum) {
+		checksum = absl::ConcatCrc32c(checksum, buffered_part_p->checksum, buffered_part_p->size);
+	}
+	auto part_number = upload_parts.size() + 1;
+	upload_parts.emplace_back();
 	write.parts.emplace_back(part_number, std::move(buffered_part_p));
 }
 
-S3UploadSession::PreparedWrite S3UploadSession::PrepareWrite(const_data_ptr_t data, idx_t size, idx_t location)
+S3UploadSession::PreparedWrite S3UploadSession::PrepareWrite(const_data_ptr_t data, idx_t size, idx_t location,
+                                                             absl::crc32c_t held_checksum,
+                                                             unique_ptr<FileWriteHold> hold)
     DUCKDB_EXCLUDES(state_lock) {
 	FailureSnapshot failure;
 	PreparedWrite result;
@@ -306,6 +421,14 @@ S3UploadSession::PreparedWrite S3UploadSession::PrepareWrite(const_data_ptr_t da
 		} else if (size > config.max_file_size - next_offset) {
 			throw IOException("S3 upload exceeds the configured maximum file size of %llu bytes", config.max_file_size);
 		} else {
+			if (hold && config.checksum && (!buffered_part || buffered_part->Held())) {
+				AppendHeldPiece(result, data, size, held_checksum, std::move(hold));
+				next_offset += size;
+				return result;
+			}
+			if (buffered_part && buffered_part->Held()) {
+				buffered_part = CopyHeldPart(*buffered_part);
+			}
 			result.buffered_part = std::move(buffered_part);
 			idx_t input_offset = 0;
 			if (result.buffered_part && size > 0) {
@@ -321,8 +444,8 @@ S3UploadSession::PreparedWrite S3UploadSession::PrepareWrite(const_data_ptr_t da
 
 			while (input_offset < size) {
 				auto remaining = size - input_offset;
-				auto part_size = config.TargetPartSize(part_etags.size());
-				auto should_buffer = part_etags.empty() ? remaining <= part_size : remaining < part_size;
+				auto part_size = config.TargetPartSize(upload_parts.size());
+				auto should_buffer = upload_parts.empty() ? remaining <= part_size : remaining < part_size;
 				if (should_buffer) {
 					result.buffered_part = AllocateBufferedPart(part_size);
 					auto copied = AppendToBufferedPart(*result.buffered_part, data + input_offset, remaining);
@@ -330,7 +453,7 @@ S3UploadSession::PreparedWrite S3UploadSession::PrepareWrite(const_data_ptr_t da
 					input_offset += copied;
 					break;
 				}
-				auto direct_size = config.DirectPartSize(part_etags.size(), remaining);
+				auto direct_size = config.DirectPartSize(upload_parts.size(), remaining);
 				ReservePart(result, data + input_offset, direct_size);
 				input_offset += direct_size;
 			}
@@ -347,10 +470,16 @@ S3UploadSession::PreparedWrite S3UploadSession::PrepareWrite(const_data_ptr_t da
 
 string S3UploadSession::InitializeMultipartUpload(FailureDisposition &disposition) {
 	string result;
+	HTTPHeaders headers;
+	if (config.checksum) {
+		headers.Set("x-amz-checksum-algorithm", "CRC32C");
+		headers.Set("x-amz-checksum-type", "FULL_OBJECT");
+	}
 	// An upload may be created even if its ID never reaches us.
 	disposition = FailureDisposition::AMBIGUOUS;
-	auto request_result = s3fs.get().PostRequest(*request_session, S3RequestOperation::CREATE_MULTIPART_UPLOAD, path,
-	                                             result, nullptr, 0, S3RequestQuery({{"uploads", ""}}));
+	auto request_result =
+	    s3fs.get().PostRequest(*request_session, S3RequestOperation::CREATE_MULTIPART_UPLOAD, path, result, nullptr, 0,
+	                           S3RequestQuery({{"uploads", ""}}), std::move(headers));
 	auto &response = request_result.response;
 	auto &request_context = request_result.context;
 	HTTPFSUtil::ThrowIfRequestError(*response, RequestType::POST_REQUEST, request_context.display_url);
@@ -448,19 +577,31 @@ void S3UploadSession::ThrowIfFailed() DUCKDB_EXCLUDES(state_lock) {
 	}
 }
 
-S3RequestResult S3UploadSession::RunUploadRequest(S3RequestOperation operation, const_data_ptr_t data, idx_t size,
-                                                  const S3RequestQuery &query) {
-	auto result = s3fs.get().PutRequest(*request_session, operation, path, data, size, query);
+S3RequestResult S3UploadSession::RunUploadRequest(S3RequestOperation operation, std::span<const HTTPBodyPiece> body,
+                                                  const S3RequestQuery &query, HTTPHeaders headers) {
+	auto result = s3fs.get().PutRequest(*request_session, operation, path, body, query, std::move(headers));
 	HTTPFSUtil::ThrowIfRequestError(*result.response, RequestType::PUT_REQUEST, result.context.display_url);
 	return result;
 }
 
-void S3UploadSession::UploadObject(const_data_ptr_t data, idx_t size) {
-	auto request_result = RunUploadRequest(S3RequestOperation::PUT_OBJECT, data, size, S3RequestQuery());
+string S3UploadSession::UploadObject(std::span<const HTTPBodyPiece> body, absl::crc32c_t object_checksum) {
+	HTTPHeaders headers;
+	if (config.checksum) {
+		headers.Set("x-amz-checksum-crc32c", EncodeChecksum(object_checksum));
+	}
+	if (config.exclusive) {
+		headers.Set("If-None-Match", "*");
+	}
+	auto request_result = RunUploadRequest(S3RequestOperation::PUT_OBJECT, body, S3RequestQuery(), std::move(headers));
 	auto &response = request_result.response;
+	VerifyCreated(config, *response, request_result.context.display_url);
 	if (response->status != HTTPStatusCode::OK_200 && response->status != HTTPStatusCode::Created_201) {
 		throw GetStatusError(*response, request_result.context);
 	}
+	if (!response->headers.HasHeader("ETag")) {
+		return {};
+	}
+	return response->headers.GetHeaderValue("ETag");
 }
 
 void S3UploadSession::UploadPart(PreparedPart &part) {
@@ -468,7 +609,15 @@ void S3UploadSession::UploadPart(PreparedPart &part) {
 	ThrowIfFailed();
 	D_ASSERT(upload_id);
 	S3RequestQuery query {{"partNumber", to_string(part.part_number)}, {"uploadId", *upload_id}};
-	auto request_result = RunUploadRequest(S3RequestOperation::UPLOAD_PART, part.data, part.size, query);
+	S3CompletedPart completed;
+	HTTPHeaders headers;
+	if (config.checksum) {
+		completed.checksum_crc32c = EncodeChecksum(part.checksum);
+		headers.Set("x-amz-checksum-crc32c", completed.checksum_crc32c);
+	}
+	HTTPBodyPiece whole {part.data, part.size};
+	const auto body = part.buffered_part ? part.buffered_part->Body(whole) : std::span<const HTTPBodyPiece>(&whole, 1);
+	auto request_result = RunUploadRequest(S3RequestOperation::UPLOAD_PART, body, query, std::move(headers));
 	auto &response = request_result.response;
 	if (response->status != HTTPStatusCode::OK_200) {
 		throw GetStatusError(*response, request_result.context);
@@ -476,14 +625,14 @@ void S3UploadSession::UploadPart(PreparedPart &part) {
 	if (!response->headers.HasHeader("ETag")) {
 		throw IOException("Unexpected response when uploading to S3");
 	}
-	auto etag = response->headers.GetHeaderValue("ETag");
-	if (etag.empty()) {
+	completed.etag = response->headers.GetHeaderValue("ETag");
+	if (completed.etag.empty()) {
 		throw IOException("Unexpected response when uploading to S3");
 	}
-	StorePartETag(part.part_number, std::move(etag));
+	StorePart(part.part_number, std::move(completed));
 }
 
-void S3UploadSession::StorePartETag(idx_t part_number, string etag) DUCKDB_EXCLUDES(state_lock) {
+void S3UploadSession::StorePart(idx_t part_number, S3CompletedPart part) DUCKDB_EXCLUDES(state_lock) {
 	FailureSnapshot failure;
 	{
 		annotated_lock_guard<annotated_mutex> guard(state_lock);
@@ -491,9 +640,9 @@ void S3UploadSession::StorePartETag(idx_t part_number, string etag) DUCKDB_EXCLU
 			failure = CaptureFailure();
 		} else {
 			D_ASSERT(part_number > 0);
-			D_ASSERT(part_number <= part_etags.size());
-			D_ASSERT(part_etags[part_number - 1].empty());
-			part_etags[part_number - 1] = std::move(etag);
+			D_ASSERT(part_number <= upload_parts.size());
+			D_ASSERT(upload_parts[part_number - 1].etag.empty());
+			upload_parts[part_number - 1] = std::move(part);
 		}
 	}
 	if (failure.primary_error) {
@@ -504,32 +653,41 @@ void S3UploadSession::StorePartETag(idx_t part_number, string etag) DUCKDB_EXCLU
 S3UploadSession::MultipartSnapshot S3UploadSession::GetMultipartSnapshot() DUCKDB_EXCLUDES(state_lock) {
 	annotated_lock_guard<annotated_mutex> guard(state_lock);
 	D_ASSERT(initialization_state == InitializationState::SUCCEEDED);
-	for (auto &etag : part_etags) {
-		if (etag.empty()) {
+	for (auto &part : upload_parts) {
+		if (part.etag.empty()) {
 			throw IOException("S3 multipart upload is missing a completed part");
 		}
 	}
-	return {multipart_upload_id, part_etags};
+	return {multipart_upload_id, upload_parts, checksum};
 }
 
-void S3UploadSession::CompleteMultipartUpload(FailureDisposition &disposition) {
+string S3UploadSession::CompleteMultipartUpload(FailureDisposition &disposition) {
 	auto snapshot = GetMultipartSnapshot();
 	D_ASSERT(snapshot.upload_id);
-	auto completion_body = S3XMLWriter::WriteCompleteMultipartUploadRequest(snapshot.etags);
+	HTTPHeaders headers;
+	if (config.checksum) {
+		headers.Set("x-amz-checksum-crc32c", EncodeChecksum(snapshot.checksum));
+		headers.Set("x-amz-checksum-type", "FULL_OBJECT");
+	}
+	if (config.exclusive) {
+		headers.Set("If-None-Match", "*");
+	}
+	auto completion_body = S3XMLWriter::WriteCompleteMultipartUploadRequest(snapshot.parts);
 
 	S3RequestQuery query {{"uploadId", *snapshot.upload_id}};
 	string result;
 	// Completion may succeed even if receiving or processing its response fails.
 	// Only a complete rejection permits abort.
 	disposition = FailureDisposition::AMBIGUOUS;
-	auto request_result =
-	    s3fs.get().PostRequest(*request_session, S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, path, result,
-	                           const_data_ptr_cast(completion_body.data()), completion_body.size(), query);
+	auto request_result = s3fs.get().PostRequest(*request_session, S3RequestOperation::COMPLETE_MULTIPART_UPLOAD, path,
+	                                             result, const_data_ptr_cast(completion_body.data()),
+	                                             completion_body.size(), query, std::move(headers));
 	auto &response = request_result.response;
 	auto &request_context = request_result.context;
 	HTTPFSUtil::ThrowIfRequestError(*response, RequestType::POST_REQUEST, request_context.display_url);
 	if (!IsSuccessfulStatus(response->status)) {
 		disposition = FailureDisposition::DEFINITIVE;
+		VerifyCreated(config, *response, request_context.display_url);
 		throw GetStatusError(*response, request_context);
 	}
 
@@ -549,6 +707,7 @@ void S3UploadSession::CompleteMultipartUpload(FailureDisposition &disposition) {
 		throw IOException("S3 multipart upload completion for \"%s\" returned an unrecognized response.",
 		                  request_context.display_url);
 	}
+	return std::move(parsed_response.etag);
 }
 
 string S3UploadSession::GetDisplayPath() const {
@@ -561,14 +720,24 @@ HTTPException S3UploadSession::GetStatusError(const HTTPResponse &response, cons
 	return S3RequestUtil::GetRequestError(request_context, response);
 }
 
-S3UploadSession::WriteClaim S3UploadSession::Write(const_data_ptr_t data, idx_t size, idx_t location) {
+string S3UploadSession::EncodeChecksum(absl::crc32c_t checksum) {
+	const auto value = BSwapIfLE(static_cast<uint32_t>(checksum));
+	return Blob::ToBase64(string_t(const_char_ptr_cast(&value), sizeof(value)));
+}
+
+S3UploadSession::WriteClaim S3UploadSession::Write(const_data_ptr_t data, idx_t size, idx_t location,
+                                                   absl::crc32c_t held_checksum, unique_ptr<FileWriteHold> hold) {
 	BeginWriteOperation();
 	WriteClaim claim(*this);
 	try {
-		auto write = PrepareWrite(data, size, location);
+		auto write = PrepareWrite(data, size, location, held_checksum, std::move(hold));
 		for (auto &part : write.parts) {
 			ThrowIfFailed();
-			UploadPart(part);
+			if (part.buffered_part && UploadsInBackground()) {
+				ScheduleUpload(std::move(part));
+			} else {
+				UploadPart(part);
+			}
 		}
 		return claim;
 	} catch (std::exception &ex) {
@@ -576,11 +745,11 @@ S3UploadSession::WriteClaim S3UploadSession::Write(const_data_ptr_t data, idx_t 
 	}
 }
 
-void S3UploadSession::Finalize() {
+string S3UploadSession::Finalize() {
 	bool already_finalized;
 	auto local_buffered_part = BeginFinalize(already_finalized);
 	if (already_finalized) {
-		return;
+		return {};
 	}
 
 	auto disposition = FailureDisposition::DEFINITIVE;
@@ -588,13 +757,15 @@ void S3UploadSession::Finalize() {
 		bool multipart_upload;
 		{
 			annotated_lock_guard<annotated_mutex> guard(state_lock);
-			multipart_upload = !part_etags.empty();
+			multipart_upload = !upload_parts.empty();
 		}
+		string etag;
 		if (!multipart_upload) {
 			if (!local_buffered_part) {
-				UploadObject(nullptr, 0);
+				etag = UploadObject({}, absl::crc32c_t {0});
 			} else {
-				UploadObject(local_buffered_part->Ptr(), local_buffered_part->size);
+				HTTPBodyPiece whole;
+				etag = UploadObject(local_buffered_part->Body(whole), local_buffered_part->checksum);
 			}
 		} else {
 			if (local_buffered_part) {
@@ -606,10 +777,12 @@ void S3UploadSession::Finalize() {
 				D_ASSERT(final_write.parts.size() == 1);
 				UploadPart(final_write.parts.front());
 			}
+			AwaitBackgroundUploads();
 			ThrowIfFailed();
-			CompleteMultipartUpload(disposition);
+			etag = CompleteMultipartUpload(disposition);
 		}
 		FinishFinalize();
+		return etag;
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		if (disposition == FailureDisposition::AMBIGUOUS) {
@@ -640,10 +813,19 @@ bool S3UploadSession::Abort() {
 
 		D_ASSERT(lifecycle_state == LifecycleState::ACTIVE);
 		lifecycle_state = LifecycleState::ABORTING;
-		auto drained = [&]() DUCKDB_NO_THREAD_SAFETY_ANALYSIS {
+		auto idle = [&]() DUCKDB_NO_THREAD_SAFETY_ANALYSIS {
 			return active_operations == 0;
 		};
-		state_lock.Await(absl::Condition(&drained));
+		if (!idle()) {
+			TaskScheduler::BlockingScope blocking;
+			state_lock.Await(absl::Condition(&idle));
+		}
+	}
+	// no operation is left to schedule a part, so the ones scheduled are the last
+	AwaitBackgroundUploads();
+	{
+		annotated_unique_lock<annotated_mutex> guard(state_lock);
+		D_ASSERT(active_operations == 0 && parts_in_flight == 0);
 		discarded_buffer = std::move(buffered_part);
 
 		if (primary_failure.primary_error) {
@@ -684,6 +866,88 @@ bool S3UploadSession::Abort() {
 		abort_error->Throw();
 	}
 	return true;
+}
+
+bool S3UploadSession::UploadsInBackground() const {
+	if (config.parts_in_flight <= 1) {
+		return false;
+	}
+	auto &scheduler = TaskScheduler::GetScheduler(s3fs.get().GetBufferManager().GetDatabase());
+	return scheduler.HasWorkers() && scheduler.NumberOfAsyncThreads() != 0;
+}
+
+void S3UploadSession::ScheduleUpload(PreparedPart part) {
+	FailureSnapshot failure;
+	optional_ptr<TaskExecutor> executor;
+	{
+		annotated_lock_guard<annotated_mutex> guard(state_lock);
+		if (primary_failure.primary_error) {
+			failure = CaptureFailure();
+		} else {
+			if (!uploads) {
+				uploads = make_uniq<TaskExecutor>(
+				    TaskScheduler::GetScheduler(s3fs.get().GetBufferManager().GetDatabase()), TaskSchedulerType::ASYNC);
+			}
+			executor = uploads.get();
+		}
+	}
+	if (failure.primary_error) {
+		ThrowFailure(failure);
+	}
+	// counted once nothing can fail before the executor takes the task, which then settles the count on every path
+	auto task = make_uniq<PartUploadTask>(*executor, *this, std::move(part));
+	{
+		annotated_lock_guard<annotated_mutex> guard(state_lock);
+		parts_in_flight++;
+	}
+	executor->ScheduleTask(std::move(task), config.parts_in_flight);
+}
+
+void S3UploadSession::UploadInBackground(PreparedPart &part) noexcept {
+	try {
+		try {
+			UploadPart(part);
+		} catch (std::exception &ex) {
+			LatchFailure(ErrorData(ex), FailureDisposition::DEFINITIVE);
+		}
+	} catch (...) { // NOLINT
+	}
+	part.buffered_part.reset();
+	FinishBackgroundUpload();
+}
+
+void S3UploadSession::FinishBackgroundUpload() noexcept {
+	shared_ptr<const string> upload_id;
+	{
+		annotated_lock_guard<annotated_mutex> guard(state_lock);
+		D_ASSERT(parts_in_flight > 0);
+		parts_in_flight--;
+		upload_id = ClaimCleanup();
+	}
+	if (upload_id) {
+		RunCleanup(*upload_id);
+	}
+}
+
+void S3UploadSession::AwaitBackgroundUploads() noexcept {
+	optional_ptr<TaskExecutor> executor;
+	{
+		annotated_lock_guard<annotated_mutex> guard(state_lock);
+		executor = uploads.get();
+	}
+	if (executor) {
+		executor->Join();
+	}
+}
+
+void S3UploadSession::AwaitFailedUploads() noexcept {
+	{
+		annotated_lock_guard<annotated_mutex> guard(state_lock);
+		if (!primary_failure.primary_error || cleanup_state == CleanupState::COMPLETE) {
+			return;
+		}
+	}
+	AwaitBackgroundUploads();
 }
 
 } // namespace duckdb

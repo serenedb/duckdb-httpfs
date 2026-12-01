@@ -266,7 +266,7 @@ vector<S3GlobResult::Entry> S3GlobResult::ConvertPage(const S3ListObjectsV2Resul
 }
 
 idx_t S3GlobResult::GetConcurrency() const {
-	const auto threads = client_context ? context.GetTaskScheduler().NumberOfAsyncThreads() + 1 : 1;
+	const auto threads = client_context ? TaskScheduler::QueryAsyncThreads(*client_context) + 1 : 1;
 	return MinValue<idx_t>(threads, max_list_concurrency);
 }
 
@@ -460,45 +460,83 @@ unique_ptr<MultiFileList> S3FileSystem::GlobFilesExtended(Context &context, cons
 }
 
 bool S3FileSystem::ListFilesExtended(Context &context, const string &directory,
-                                     const std::function<void(OpenFileInfo &info)> &callback) {
-	return ListFilesExtended(directory, callback, context, S3AuthResolveOptions::ForOperation(context));
-}
-
-bool S3FileSystem::ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-                                     Context &context, const S3AuthResolveOptions &options) {
+                                     const std::function<void(OpenFileInfo &info)> &callback,
+                                     const ListFilesOptions &options) {
+	const auto auth_options = S3AuthResolveOptions::ForOperation(context);
 	string trimmed_dir = directory;
 	auto sep = PathSeparator(trimmed_dir);
 	StringUtil::RTrim(trimmed_dir, sep);
-	auto glob_path = JoinPath(trimmed_dir, "**");
-	if (!options.enable_deprecated_url_parameters && glob_path != trimmed_dir + sep + "**") {
+	if (!auth_options.enable_deprecated_url_parameters && JoinPath(trimmed_dir, "**") != trimmed_dir + sep + "**") {
 		auto hint = directory.find('?') != string::npos ? S3Settings::LegacyURLBehaviorHint() : string();
 		throw IOException("S3 directory path cannot be represented literally by filesystem path joining; "
 		                  "use a directory without '?' or path normalization%s",
 		                  hint);
 	}
-	auto glob_res = make_uniq<S3GlobResult>(*this, glob_path, context, options);
+	return ListDirectory(
+	    context, directory,
+	    [&](OpenFileInfo &file, const string &url) {
+		    if (JoinPath(directory, file.path) != url) {
+			    throw IOException("S3 directory entry cannot be represented without changing its path; "
+			                      "filesystem path normalization changes the listed object key");
+		    }
+		    callback(file);
+	    },
+	    options, auth_options, false);
+}
 
-	if (glob_res->GetExpandResult() == FileExpandResult::NO_FILES) {
-		return false;
-	}
-	auto base_path = trimmed_dir + sep;
-
-	for (auto file : glob_res->Files()) {
-		if (!StringUtil::StartsWith(file.path, base_path)) {
-			throw InvalidInputException(
-			    "Globbed directory \"%s\", but found file \"%s\" that does not start with base path \"%s\"", directory,
-			    file.path, base_path);
+bool S3FileSystem::ListDirectory(Context &context, const string &directory,
+                                 const std::function<void(OpenFileInfo &file, const string &url)> &callback,
+                                 const ListFilesOptions &options, const S3AuthResolveOptions &auth_options,
+                                 bool markers) {
+	const auto mode = options.recursive ? S3ListMode::FLAT : S3ListMode::HIERARCHICAL;
+	FileLookupInfo info;
+	auto auth_params = ResolveDirectory(context, directory, auth_options, info);
+	const auto &path = info.file.path;
+	auto sep = PathSeparator(path);
+	const auto prefix = S3Url::Parse(path, auth_params).GetKey();
+	auto session = S3RequestExecutor::CreateSession(context, info.file, auth_params);
+	const auto base_url = S3Url::GetDisplayUrl(path, auth_params);
+	const auto url_options = path.substr(base_url.size());
+	auto child_name = [&](const string &key) {
+		if (!StringUtil::StartsWith(key, prefix)) {
+			throw IOException("Malformed S3 list response for \"%s\": \"%s\" is not below it", directory, key);
 		}
-		auto relative_path = file.path.substr(base_path.size());
-		if (JoinPath(directory, relative_path) != file.path) {
-			throw IOException("S3 directory entry cannot be represented without changing its path; "
-			                  "filesystem path normalization changes the listed object key");
-		}
-		file.path = std::move(relative_path);
-		callback(file);
-	}
+		return key.substr(prefix.size());
+	};
 
-	return true;
+	bool listed = false;
+	string continuation_token;
+	do {
+		if (context.IsInterrupted()) {
+			throw InterruptException();
+		}
+		auto response = AWSListObjectV2::Request(GetEncryptionUtil(), *session, path, continuation_token, mode);
+		vector<OpenFileInfo> files;
+		AWSListObjectV2::AppendFileList(response, files, markers);
+		auto captured = session->Capture();
+		auto &snapshot = captured.snapshot->Cast<S3RequestSnapshot>();
+		for (auto &file : files) {
+			file.path = child_name(file.path);
+			if (snapshot.region_redirected) {
+				file.extended_info->options["s3_region"] = snapshot.auth_params.GetCredentials().region;
+			}
+			listed = true;
+			callback(file, base_url + file.path + url_options);
+		}
+		for (const auto &common_prefix : response.common_prefixes) {
+			OpenFileInfo subdirectory(child_name(S3Url::Decode(common_prefix)));
+			StringUtil::RTrim(subdirectory.path, sep);
+			if (subdirectory.path.empty()) {
+				continue;
+			}
+			subdirectory.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+			subdirectory.extended_info->options.emplace("type", Value("directory"));
+			listed = true;
+			callback(subdirectory, base_url + subdirectory.path + url_options);
+		}
+		continuation_token = std::move(response.continuation_token);
+	} while (!continuation_token.empty());
+	return listed;
 }
 
 struct S3ListRequest {
@@ -581,11 +619,12 @@ S3ListObjectsV2Result AWSListObjectV2::Request(EncryptionUtil &encryption_util, 
 	return std::move(result.response);
 }
 
-void AWSListObjectV2::AppendFileList(const S3ListObjectsV2Result &response, vector<OpenFileInfo> &result) {
+void AWSListObjectV2::AppendFileList(const S3ListObjectsV2Result &response, vector<OpenFileInfo> &result,
+                                     bool markers) {
 	for (const auto &object : response.objects) {
 		try {
 			auto parsed_path = S3Url::Decode(object.key);
-			if (parsed_path.back() == '/') {
+			if (!markers && parsed_path.back() == '/') {
 				continue;
 			}
 			OpenFileInfo result_file(parsed_path);

@@ -5,6 +5,8 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/database.hpp"
 
+#include <sys/stat.h>
+
 namespace duckdb {
 
 // we statically compile in the TLS library, which means the cert file location of the build machine is the
@@ -27,6 +29,16 @@ HTTPFSUtil::HTTPFSUtil(optional_ptr<DatabaseInstance> db_p) : db(db_p) {
 
 bool HTTPFSUtil::IsSecureConnection(const string &proto_host_port) {
 	return StringUtil::StartsWith(StringUtil::Lower(proto_host_port), "https://");
+}
+
+string HTTPFSUtil::FindCertificateFile() {
+	for (auto location : CERT_FILE_LOCATIONS) {
+		struct stat buf;
+		if (stat(location, &buf) == 0) {
+			return location;
+		}
+	}
+	return string();
 }
 
 static shared_ptr<const string> ReadCertificateBundle(FileSystem &fs, const string &path) {

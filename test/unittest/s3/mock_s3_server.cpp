@@ -533,10 +533,10 @@ public:
 	void Record(const httplib::Request &request, int status) const DUCKDB_EXCLUDES(observation_lock, upload_lock) {
 		MockS3RequestObservation observation;
 		for (const auto &header : request.headers) {
-			auto value = StringUtil::CIEquals(header.first, "x-amz-server-side-encryption-customer-key")
-			                 ? string("redacted")
-			                 : header.second;
-			observation.headers.emplace_back(header.first, std::move(value));
+			const auto secret =
+			    StringUtil::CIEquals(header.first, "x-amz-server-side-encryption-customer-key") ||
+			    StringUtil::CIEquals(header.first, "x-amz-copy-source-server-side-encryption-customer-key");
+			observation.headers.emplace_back(header.first, secret ? string("redacted") : header.second);
 		}
 		observation.method = request.method;
 		observation.path = request.path;
@@ -1192,7 +1192,7 @@ public:
 		return false;
 	}
 
-	//! Answer HEAD, GET and ListObjectsV2 for every extra object, with the credential and region
+	//! Answer HEAD, GET, DELETE and ListObjectsV2 for every extra object, with the credential and region
 	//! checks of the configured object and none of its injected failures
 	void RegisterExtraObjectRoutes() {
 		set<string> extra_buckets;
@@ -1211,6 +1211,13 @@ public:
 			};
 			server.Get(object_path, get_object);
 			server.Get("https?://[^/]+" + object_path, get_object);
+			server.Delete(object_path, [this](const httplib::Request &request, httplib::Response &response) {
+				if (SendRegionRedirectOrAuthFailure(request, response)) {
+					return;
+				}
+				response.status = 204;
+				Record(request, response.status);
+			});
 		}
 		for (auto &bucket : extra_buckets) {
 			auto list_extra_objects = [this, bucket](const httplib::Request &request, httplib::Response &response) {

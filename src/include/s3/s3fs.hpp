@@ -104,13 +104,20 @@ public:
 	bool OnDiskFile(FileHandle &handle) override;
 	void RemoveFile(Context &context, const string &filename) override;
 	void RemoveFiles(Context &context, const vector<string> &filenames) override;
+	void CopyFile(Context &context, const string &source, const string &target) override;
+	void MoveFile(Context &context, const string &source, const string &target) override;
+	bool IsSameFile(Context &context, const string &path, const string &other) override;
+	void CreateDirectory(Context &context, const string &directory) override;
+	bool CreateDirectoryExtended(Context &context, const string &directory,
+	                             const CreateDirectoryOptions &options) override;
 	void RemoveDirectory(Context &context, const string &directory) override;
 	void FileSync(FileHandle &handle) override;
 	void AbortFileWrite(FileHandle &handle) override;
 	FileWriteMode GetWriteMode(FileHandle &) override;
 	void Write(FileHandle &handle, void *buffer, int64_t nr_bytes, idx_t location) override;
+	void WriteHeld(FileHandle &handle, data_ptr_t buffer, idx_t nr_bytes, idx_t location, uint32_t crc32c,
+	               unique_ptr<FileWriteHold> hold) override;
 
-	//! S3 is object storage so directories effectively always exist
 	FileExistence TryDirectoryExists(Context &context, const string &directory,
 	                                 optional_ptr<ErrorData> error = nullptr) override;
 
@@ -123,10 +130,10 @@ public:
 	                                  std::span<const FileReadTarget> targets) override;
 	S3RequestResult PostRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &s3_url,
 	                            string &buffer_out, const_data_ptr_t buffer_in, idx_t buffer_in_len,
-	                            const S3RequestQuery &query = S3RequestQuery());
+	                            const S3RequestQuery &query = S3RequestQuery(), HTTPHeaders extra_headers = {});
 	S3RequestResult PutRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &s3_url,
-	                           const_data_ptr_t buffer_in, idx_t buffer_in_len,
-	                           const S3RequestQuery &query = S3RequestQuery());
+	                           std::span<const HTTPBodyPiece> body, const S3RequestQuery &query = S3RequestQuery(),
+	                           HTTPHeaders extra_headers = {});
 	S3RequestResult DeleteRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &s3_url,
 	                              const S3RequestQuery &query);
 	unique_ptr<HTTPResponse> DeleteRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) override;
@@ -141,7 +148,8 @@ protected:
 	void ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,
 	                             const HTTPReadConfig &read_config, const HTTPResponse &response) override;
 	bool ListFilesExtended(Context &context, const string &directory,
-	                       const std::function<void(OpenFileInfo &info)> &callback) override;
+	                       const std::function<void(OpenFileInfo &info)> &callback,
+	                       const ListFilesOptions &options) override;
 	bool SupportsListFilesExtended() const override;
 	unique_ptr<MultiFileList> GlobFilesExtended(Context &context, const string &path,
 	                                            const FileGlobInput &input) override;
@@ -149,11 +157,17 @@ protected:
 	unique_ptr<HTTPFileHandle> CreateHandle(const OpenFileInfo &file, FileOpenFlags flags, Context &context) override;
 
 private:
+	bool TryCopyObject(Context &context, const string &source, const string &target);
 	void RemoveFiles(const vector<string> &paths, Context &context, const S3AuthResolveOptions &options);
-	bool ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
-	                       Context &context, const S3AuthResolveOptions &options);
+	S3AuthParams ResolveDirectory(Context &context, const string &directory, const S3AuthResolveOptions &options,
+	                              FileLookupInfo &info);
+	bool ListDirectory(Context &context, const string &directory,
+	                   const std::function<void(OpenFileInfo &file, const string &url)> &callback,
+	                   const ListFilesOptions &options, const S3AuthResolveOptions &auth_options, bool markers);
 	S3RequestResult RunS3BulkDeleteRequest(HTTPRequestSession &session, const string &secret_lookup_url,
 	                                       const string &body, idx_t key_count, string &result);
+	void WriteAt(FileHandle &handle, const_data_ptr_t data, idx_t size, idx_t location, uint32_t crc32c,
+	             unique_ptr<FileWriteHold> hold);
 
 	//! Database-owned buffer manager.
 	BufferManager &buffer_manager;

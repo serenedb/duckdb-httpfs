@@ -59,10 +59,10 @@ unique_ptr<HTTPResponse> HTTPFileSystem::RunPostRequest(const HTTPRequestTarget 
 }
 
 unique_ptr<HTTPResponse> HTTPFileSystem::RunPutRequest(const HTTPRequestTarget &target, const HTTPHeaders &header_map,
-                                                       HTTPFSParams &http_params, const_data_ptr_t buffer_in,
-                                                       idx_t buffer_in_len, const string &content_type,
+                                                       HTTPFSParams &http_params, std::span<const HTTPBodyPiece> body,
+                                                       const string &content_type,
                                                        const HTTPSendCallback &send_request) {
-	PutRequestInfo put_request(target.http_url, header_map, http_params, buffer_in, buffer_in_len, content_type);
+	PutRequestInfo put_request(target.http_url, header_map, http_params, body, content_type);
 	return send_request(put_request);
 }
 

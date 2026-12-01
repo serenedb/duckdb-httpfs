@@ -46,13 +46,18 @@ void HTTPFSUtil::LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> res
 	if (!request.params.logger || !request.params.logger->ShouldLog(HTTPLogType::NAME, HTTPLogType::LEVEL)) {
 		return;
 	}
-	if (!request.headers.HasHeader("x-amz-server-side-encryption-customer-key")) {
-		HTTPUtil::LogRequest(request, response);
-		return;
+	static constexpr const char *SSE_CUSTOMER_KEYS[] = {"x-amz-server-side-encryption-customer-key",
+	                                                    "x-amz-copy-source-server-side-encryption-customer-key"};
+	unique_ptr<BaseRequest> sanitized_request;
+	for (const auto header : SSE_CUSTOMER_KEYS) {
+		if (request.headers.HasHeader(header)) {
+			if (!sanitized_request) {
+				sanitized_request = make_uniq<BaseRequest>(request);
+			}
+			sanitized_request->headers.Set(header, "redacted");
+		}
 	}
-	auto sanitized_request = request;
-	sanitized_request.headers.Set("x-amz-server-side-encryption-customer-key", "redacted");
-	HTTPUtil::LogRequest(sanitized_request, response);
+	HTTPUtil::LogRequest(sanitized_request ? *sanitized_request : request, response);
 }
 
 bool HTTPFSUtil::ShouldRetry(const BaseRequest &request, const HTTPResponse &response) {

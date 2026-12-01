@@ -17,6 +17,7 @@
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/logging/logger.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/settings.hpp"
 
@@ -83,7 +84,7 @@ const string &S3RequestQuery::CanonicalQuery() const {
 }
 
 const S3RequestOperationInfo &S3RequestUtil::GetOperationInfo(S3RequestOperation operation) {
-	static const array<S3RequestOperationInfo, 10> OPERATION_INFO = {
+	static const array<S3RequestOperationInfo, 11> OPERATION_INFO = {
 	    S3RequestOperationInfo {RequestType::HEAD_REQUEST, S3RequestTarget::OBJECT, "checking", true,
 	                            S3ThrottleRetry::BY_STATUS, false, false, true},
 	    S3RequestOperationInfo {RequestType::GET_REQUEST, S3RequestTarget::OBJECT, "reading", true,
@@ -103,7 +104,9 @@ const S3RequestOperationInfo &S3RequestUtil::GetOperationInfo(S3RequestOperation
 	    S3RequestOperationInfo {RequestType::POST_REQUEST, S3RequestTarget::OBJECT, "completing multipart upload for",
 	                            false, S3ThrottleRetry::BY_STATUS, true, false, true},
 	    S3RequestOperationInfo {RequestType::DELETE_REQUEST, S3RequestTarget::OBJECT, "aborting multipart upload for",
-	                            true, S3ThrottleRetry::BY_STATUS, false, false, false}};
+	                            true, S3ThrottleRetry::BY_STATUS, false, false, false},
+	    S3RequestOperationInfo {RequestType::PUT_REQUEST, S3RequestTarget::OBJECT, "copying to", true,
+	                            S3ThrottleRetry::BY_STATUS, false, true, true}};
 	auto index = static_cast<idx_t>(operation);
 	if (index >= OPERATION_INFO.size()) {
 		throw InternalException("Unknown S3 request operation");
@@ -147,6 +150,7 @@ private:
 		    {"Content-MD5", "Content-MD5"},
 		    {"Range", "Range"},
 		    {"If-Match", "If-Match"},
+		    {"If-None-Match", "If-None-Match"},
 		    {"x-amz-date", "x-amz-date"},
 		    {"x-amz-content-sha256", "x-amz-content-sha256"},
 		    {"x-amz-security-token", "x-amz-security-token"},
@@ -156,6 +160,12 @@ private:
 		    {"x-amz-server-side-encryption-customer-algorithm", "x-amz-server-side-encryption-customer-algorithm"},
 		    {"x-amz-server-side-encryption-customer-key", "x-amz-server-side-encryption-customer-key"},
 		    {"x-amz-server-side-encryption-customer-key-md5", "x-amz-server-side-encryption-customer-key-md5"},
+		    {"x-amz-copy-source-server-side-encryption-customer-algorithm",
+		     "x-amz-copy-source-server-side-encryption-customer-algorithm"},
+		    {"x-amz-copy-source-server-side-encryption-customer-key",
+		     "x-amz-copy-source-server-side-encryption-customer-key"},
+		    {"x-amz-copy-source-server-side-encryption-customer-key-md5",
+		     "x-amz-copy-source-server-side-encryption-customer-key-md5"},
 		};
 		return headers;
 	}
@@ -393,11 +403,16 @@ static void VerifyCopySourceAccess(optional_ptr<DatabaseInstance> database, cons
 
 HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const ParsedS3Url &parsed_url,
                                          S3RequestOperation operation, const S3RequestQuery &query,
-                                         const S3AuthParams &auth_params, string date_now, string datetime_now,
+                                         const S3AuthParams &stored_auth_params, string date_now, string datetime_now,
                                          string payload_hash, string content_type, string content_md5,
                                          const HTTPConfiguredHeaders &configured_headers,
                                          const HTTPReadCondition &read_condition,
-                                         optional_ptr<DatabaseInstance> database) {
+                                         optional_ptr<DatabaseInstance> database, const HTTPHeaders &extra_headers) {
+	std::optional<S3AuthParams> renewed;
+	if (stored_auth_params.GetCredentials().from_chain) {
+		renewed = stored_auth_params.WithCurrentCredentials();
+	}
+	const auto &auth_params = renewed ? *renewed : stored_auth_params;
 	const auto &host = parsed_url.GetHost();
 	auto &operation_info = GetOperationInfo(operation);
 	const auto &encoded_path = operation_info.target == S3RequestTarget::BUCKET ? parsed_url.GetEncodedBucketPath()
@@ -407,6 +422,9 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 	auto &request_options = auth_params.GetRequestOptions();
 	auto headers = CreateConfiguredS3Headers(configured_headers, provider.GetType());
 	VerifyCopySourceAccess(database, auth_params, headers);
+	for (const auto &header : extra_headers) {
+		headers.Set(header.first, header.second);
+	}
 	auto auth_type = provider.GetAuthType(auth_params);
 	// GCS rejects x-goog-if-generation-match on AWS4-HMAC-SHA256 (HMAC key) requests with 400 ExcessHeaderValues.
 	// The response generation is still validated after the read.
@@ -513,11 +531,12 @@ static bool TryRefreshS3AuthMaterial(optional_ptr<ClientContext> client_context,
 	if (!credential_refresh_enabled) {
 		return false;
 	}
-	if (!client_context) {
-		return false;
-	}
 	if (ReloadS3AuthMaterial(context, file, auth_params, http_params, preserve_region)) {
 		return true;
+	}
+	// Refreshing a secret's credentials creates a secret, which takes a client context
+	if (!client_context) {
+		return false;
 	}
 
 	auto http_state = HTTPState::TryGetState(*client_context);
@@ -570,9 +589,10 @@ S3RequestData S3RequestExecutor::CreateRequestData(EncryptionUtil &encryption_ut
 	                             ? parsed_s3_url.GetBucketHTTPUrl(query.WireQuery())
 	                             : parsed_s3_url.GetHTTPUrl(query.WireQuery());
 	auto database = result.http_params->http_util.Cast<HTTPFSUtil>().TryGetDatabase();
-	result.headers = S3RequestUtil::CreateHeaders(
-	    encryption_util, parsed_s3_url, spec.operation, query, result.auth_params, "", "", spec.payload_hash,
-	    spec.content_type, spec.content_md5, session_request.configured_headers, spec.read_condition, database);
+	result.headers = S3RequestUtil::CreateHeaders(encryption_util, parsed_s3_url, spec.operation, query,
+	                                              result.auth_params, "", "", spec.payload_hash, spec.content_type,
+	                                              spec.content_md5, session_request.configured_headers,
+	                                              spec.read_condition, database, spec.extra_headers);
 	return result;
 }
 
@@ -751,10 +771,11 @@ bool S3RequestExecutor::TryRefreshSession(HTTPRequestSession &session, const S3R
 	}
 
 	auto client_context = current_snapshot.client_context.lock();
-	if (!client_context) {
+	auto database = client_context ? nullptr : current_snapshot.database.lock();
+	if (!client_context && !database) {
 		return false;
 	}
-	Context &context = client_context->GetContext();
+	Context &context = client_context ? client_context->GetContext() : database->GetContext();
 	auto refreshed_auth_params = current_snapshot.auth_params;
 	auto refreshed_http_params = current_snapshot.Params();
 	if (!TryRefreshS3AuthMaterial(client_context, context, current_snapshot.file, refreshed_auth_params,
@@ -901,9 +922,11 @@ shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy() const {
 }
 
 shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy(const HTTPFSParams &http_params) const {
-	return make_shared_ptr<S3RequestSnapshot>(http_params, auth_params, file, client_context,
-	                                          credential_refresh_enabled, region_redirected, credential_generation,
-	                                          multipart_upload_policy);
+	auto result =
+	    make_shared_ptr<S3RequestSnapshot>(http_params, auth_params, file, client_context, credential_refresh_enabled,
+	                                       region_redirected, credential_generation, multipart_upload_policy);
+	result->database = database;
+	return result;
 }
 
 string S3RequestUtil::GetPayloadHash(EncryptionUtil &encryption_util, const_data_ptr_t buffer, idx_t buffer_len) {
@@ -920,46 +943,48 @@ string S3RequestUtil::GetPayloadHash(EncryptionUtil &encryption_util, const_data
 
 S3RequestResult S3FileSystem::PostRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &url,
                                           string &result, const_data_ptr_t buffer_in, idx_t buffer_in_len,
-                                          const S3RequestQuery &query) {
+                                          const S3RequestQuery &query, HTTPHeaders extra_headers) {
 	if (S3RequestUtil::GetOperationInfo(operation).request_type != RequestType::POST_REQUEST) {
 		throw InternalException("S3 PostRequest requires a POST operation");
 	}
 	auto payload_hash = S3RequestUtil::GetPayloadHash(GetEncryptionUtil(), buffer_in, buffer_in_len);
 	const string content_type = "application/octet-stream";
-	return S3RequestExecutor::RunSession(
-	    GetEncryptionUtil(), session,
-	    S3RequestSpec {url, operation, [&](const ParsedS3Url &) { return query; }, payload_hash, content_type, ""},
-	    [&](S3RequestData &request_data) {
-		    result.clear();
-		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    auto response =
-		        RunPostRequest(request_data.target, request_data.headers, params, result, buffer_in, buffer_in_len,
-		                       [&](BaseRequest &request) {
-			                       return S3RequestExecutor::SendSessionRequest(session, request_data, request);
-		                       });
-		    return HTTPResultBase {std::move(response)};
-	    });
+	S3RequestSpec spec {url, operation, [&](const ParsedS3Url &) { return query; }, payload_hash, content_type, ""};
+	spec.extra_headers = std::move(extra_headers);
+	return S3RequestExecutor::RunSession(GetEncryptionUtil(), session, spec, [&](S3RequestData &request_data) {
+		result.clear();
+		auto &params = request_data.http_params->Cast<HTTPFSParams>();
+		auto response = RunPostRequest(request_data.target, request_data.headers, params, result, buffer_in,
+		                               buffer_in_len, [&](BaseRequest &request) {
+			                               return S3RequestExecutor::SendSessionRequest(session, request_data, request);
+		                               });
+		return HTTPResultBase {std::move(response)};
+	});
 }
 
 S3RequestResult S3FileSystem::PutRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &url,
-                                         const_data_ptr_t buffer_in, idx_t buffer_in_len, const S3RequestQuery &query) {
+                                         std::span<const HTTPBodyPiece> body, const S3RequestQuery &query,
+                                         HTTPHeaders extra_headers) {
 	if (S3RequestUtil::GetOperationInfo(operation).request_type != RequestType::PUT_REQUEST) {
 		throw InternalException("S3 PutRequest requires a PUT operation");
 	}
-	auto payload_hash = S3RequestUtil::GetPayloadHash(GetEncryptionUtil(), buffer_in, buffer_in_len);
+	string payload_hash = "UNSIGNED-PAYLOAD";
+	if (!extra_headers.HasHeader("x-amz-checksum-crc32c")) {
+		D_ASSERT(body.size() <= 1);
+		const auto whole = body.empty() ? HTTPBodyPiece() : body.front();
+		payload_hash = S3RequestUtil::GetPayloadHash(GetEncryptionUtil(), whole.data, whole.size);
+	}
 	const string content_type = "application/octet-stream";
-	return S3RequestExecutor::RunSession(
-	    GetEncryptionUtil(), session,
-	    S3RequestSpec {url, operation, [&](const ParsedS3Url &) { return query; }, payload_hash, content_type, ""},
-	    [&](S3RequestData &request_data) {
-		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    auto response =
-		        RunPutRequest(request_data.target, request_data.headers, params, buffer_in, buffer_in_len, content_type,
-		                      [&](BaseRequest &request) {
-			                      return S3RequestExecutor::SendSessionRequest(session, request_data, request);
-		                      });
-		    return HTTPResultBase {std::move(response)};
-	    });
+	S3RequestSpec spec {url, operation, [&](const ParsedS3Url &) { return query; }, payload_hash, content_type, ""};
+	spec.extra_headers = std::move(extra_headers);
+	return S3RequestExecutor::RunSession(GetEncryptionUtil(), session, spec, [&](S3RequestData &request_data) {
+		auto &params = request_data.http_params->Cast<HTTPFSParams>();
+		auto response = RunPutRequest(request_data.target, request_data.headers, params, body, content_type,
+		                              [&](BaseRequest &request) {
+			                              return S3RequestExecutor::SendSessionRequest(session, request_data, request);
+		                              });
+		return HTTPResultBase {std::move(response)};
+	});
 }
 
 void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,

@@ -1,0 +1,42 @@
+# name: test/sql/copy/s3/url_compatibility_directory.test
+# description: Under URL compatibility mode a '?' in a directory is part of its key, also for its markers and listings
+# group: [s3]
+
+require httpfs
+
+require-env S3_TEST_SERVER_AVAILABLE 1
+
+require-env AWS_DEFAULT_REGION
+
+require-env AWS_ACCESS_KEY_ID
+
+require-env AWS_SECRET_ACCESS_KEY
+
+require-env DUCKDB_S3_ENDPOINT
+
+require-env DUCKDB_S3_USE_SSL
+
+set ignore_error_messages
+
+statement ok
+SET s3_enable_deprecated_url_parameters=true;
+
+statement ok
+SET s3_url_compatibility_mode=true;
+
+statement ok
+COPY (SELECT 1 AS part, 'first' AS value) TO 's3://test-bucket/url_compatibility_directory/dir?x' (FORMAT csv, PARTITION_BY (part), OVERWRITE);
+
+statement ok
+COPY (SELECT 2 AS part, 'second' AS value) TO 's3://test-bucket/url_compatibility_directory/dir?x' (FORMAT csv, PARTITION_BY (part), OVERWRITE);
+
+statement ok
+SET s3_url_compatibility_mode=false;
+
+statement ok
+RESET s3_enable_deprecated_url_parameters;
+
+query I
+FROM glob('s3://test-bucket/url_compatibility_directory/**');
+----
+s3://test-bucket/url_compatibility_directory/dir?x/part=2/data_0.csv

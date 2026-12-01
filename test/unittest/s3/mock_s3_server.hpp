@@ -255,7 +255,7 @@ struct MockS3ServerConfig {
 	bool use_ssl = false;
 	MockS3ObjectConfig object;
 	//! Objects served beside `object`, so that a test can express a second location and a bucket
-	//! holding more than one key. They answer HEAD, GET and ListObjectsV2 with the same credential
+	//! holding more than one key. They answer HEAD, GET, DELETE and ListObjectsV2 with the same credential
 	//! and region checks as `object`, and with none of the injected failures. Their bucket must
 	//! differ from `object.bucket`, because the routes of the two would otherwise collide.
 	vector<MockS3ObjectConfig> extra_objects;
