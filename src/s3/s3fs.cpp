@@ -362,8 +362,10 @@ static bool SetCopySource(const ParsedS3Url &source, const S3Provider &provider,
 
 void S3FileSystem::CopyFile(Context &context, const string &source, const string &target) {
 	RefuseSameFile(context, source, target);
-	if (!CanHandleFile(target) || !TryCopyObject(context, source, target)) {
-		BaseFileSystem::CopyFile(context, source, target);
+	if (!CanHandleFile(target)) {
+		CopyFileThrough(context, source, target, nullptr);
+	} else if (!TryCopyObject(context, source, target)) {
+		CopyFileThrough(context, source, target, this);
 	}
 }
 
