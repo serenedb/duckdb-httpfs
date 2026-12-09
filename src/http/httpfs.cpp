@@ -607,7 +607,7 @@ vector<OpenFileInfo> HTTPFileSystem::Glob(const string &path, FileOpener *opener
 	return {path}; // FIXME
 }
 
-bool HTTPFileSystem::CanSeek() {
+bool HTTPFileHandle::CanSeek() {
 	return true;
 }
 
